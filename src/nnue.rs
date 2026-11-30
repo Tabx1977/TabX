@@ -22,7 +22,7 @@ use crate::position::Position;
 use crate::types::*;
 
 // HIDDEN, BUCKET_LAYOUT and NET_NAME, written by build.rs for the network it
-// compiles in (`nets/gen4.bin` unless the environment names another).
+// compiles in (`nets/gen8.bin` unless the environment names another).
 include!(concat!(env!("OUT_DIR"), "/net.rs"));
 const OUTPUT_BUCKETS: usize = 8;
 /// Mirror the board horizontally when the viewer's king is on files e-h.
@@ -293,12 +293,20 @@ impl Accumulator {
     }
 }
 
+/// Largest `clamp(acc[i], 0, QA)^2 * |weights[i]|`: the trainer clips output
+/// weights to 127. The vector versions of `screlu_dot` add such products up
+/// in 32-bit lanes, and check that a lane cannot overflow.
+#[cfg(target_arch = "x86_64")]
+const LARGEST_PRODUCT: usize = (QA * QA * 127) as usize;
+
 /// Sum over `i` of `clamp(acc[i], 0, QA)^2 * weights[i]`.
 #[cfg(target_feature = "avx2")]
 #[inline(always)]
-fn screlu_dot(acc: &[i16; HIDDEN], weights: &[i16; HIDDEN]) -> i64 {
+pub(crate) fn screlu_dot(acc: &[i16; HIDDEN], weights: &[i16; HIDDEN]) -> i64 {
     use std::arch::x86_64::*;
     const _: () = assert!(HIDDEN.is_multiple_of(16));
+    // Each of the 8 lanes adds up HIDDEN / 8 products.
+    const _: () = assert!(HIDDEN / 8 * LARGEST_PRODUCT <= i32::MAX as usize);
     // SAFETY: AVX2 is enabled at compile time (checked by the `cfg`), and all
     // loads stay inside the two arrays because HIDDEN is a multiple of 16.
     unsafe {
@@ -320,9 +328,44 @@ fn screlu_dot(acc: &[i16; HIDDEN], weights: &[i16; HIDDEN]) -> i64 {
     }
 }
 
-#[cfg(not(target_feature = "avx2"))]
+/// The same with SSE2, which every x86-64 processor has, for builds without
+/// AVX2 (`x86-64-v2` and older).
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[inline(always)]
-fn screlu_dot(acc: &[i16; HIDDEN], weights: &[i16; HIDDEN]) -> i64 {
+pub(crate) fn screlu_dot(acc: &[i16; HIDDEN], weights: &[i16; HIDDEN]) -> i64 {
+    use std::arch::x86_64::*;
+    const _: () = assert!(HIDDEN.is_multiple_of(8));
+    // Each of the 4 lanes adds up HIDDEN / 4 products.
+    const _: () = assert!(HIDDEN / 4 * LARGEST_PRODUCT <= i32::MAX as usize);
+    // SAFETY: SSE2 is part of x86-64, and all loads stay inside the two
+    // arrays because HIDDEN is a multiple of 8.
+    unsafe {
+        let zero = _mm_setzero_si128();
+        let qa = _mm_set1_epi16(QA as i16);
+        let mut sum = _mm_setzero_si128();
+        for i in (0..HIDDEN).step_by(8) {
+            let v = _mm_loadu_si128(acc.as_ptr().add(i).cast());
+            let w = _mm_loadu_si128(weights.as_ptr().add(i).cast());
+            let v = _mm_min_epi16(_mm_max_epi16(v, zero), qa);
+            let product = _mm_madd_epi16(_mm_mullo_epi16(v, w), v);
+            sum = _mm_add_epi32(sum, product);
+        }
+        let mut lanes = [0i32; 4];
+        _mm_storeu_si128(lanes.as_mut_ptr().cast(), sum);
+        lanes.iter().map(|&x| x as i64).sum()
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub(crate) fn screlu_dot(acc: &[i16; HIDDEN], weights: &[i16; HIDDEN]) -> i64 {
+    screlu_dot_plain(acc, weights)
+}
+
+/// `screlu_dot` without vector instructions: for other processors, and for
+/// the tests to check the vector versions against.
+#[cfg(any(test, not(target_arch = "x86_64")))]
+pub(crate) fn screlu_dot_plain(acc: &[i16; HIDDEN], weights: &[i16; HIDDEN]) -> i64 {
     let mut sum = 0i64;
     for i in 0..HIDDEN {
         let v = (acc[i] as i32).clamp(0, QA);

@@ -530,7 +530,7 @@ fn feed(limit: u64, to_workers: mpsc::SyncSender<Vec<Vec<u8>>>) -> u64 {
             if to_workers.send(std::mem::replace(&mut batch, Vec::with_capacity(BATCH))).is_err() {
                 break;
             }
-            if lines_read % (BATCH as u64 * 2048) == 0 {
+            if lines_read.is_multiple_of(BATCH as u64 * 2048) {
                 eprintln!("{lines_read} lines read");
             }
         }

@@ -8,8 +8,7 @@ TabX has no graphical interface. Load it in any chess GUI that speaks UCI
 (Cute Chess, En Croissant, Nibbler, Arena, BanksiaGUI, ...) or drive it from
 the command line. Standard chess and Chess960 are both supported.
 
-The engine is young and still getting stronger; see "The network" below for
-where it stands.
+The engine is young: 1.0 is its first release meant for rating lists.
 
 ## Getting it
 
@@ -72,23 +71,23 @@ board), `eval` (static evaluation), `bench [depth]` and `perft <depth>`.
 | Search | `src/search.rs` | Iterative deepening, aspiration windows, principal variation search, null move pruning, reverse futility pruning, razoring, late move reductions (for quiet moves and for captures) and late move pruning, futility and history pruning, static exchange pruning, singular extensions, internal iterative reductions, quiescence search. |
 | Move ordering | `src/movepick.rs`, `src/history.rs` | Staged: hash move, winning captures, killers, quiet moves by history, losing captures. History tables: butterfly (kept apart by whether the move's two squares are attacked), pawn structure, capture, continuation, and correction history for the evaluation. |
 | Transposition table | `src/tt.rs` | Lockless, shared between threads, three 10-byte entries per 32-byte bucket. |
-| Evaluation | `src/nnue.rs`, `nets/` | NNUE with incrementally updated accumulators and AVX2 inference. |
+| Evaluation | `src/nnue.rs`, `nets/` | NNUE with incrementally updated accumulators; AVX2 inference, and SSE2 on CPUs without AVX2. |
 | Threads | `src/search.rs`, `src/uci.rs` | Lazy SMP: every thread searches the same position and shares the transposition table. |
 | Time management | `src/uci.rs`, `src/search.rs` | A move gets a share of the clock plus the coming increments (or an even share of the time to the next control), a smaller one in the first moves of a game and a larger one when the engine thinks on the opponent's time. The search stops early when the best move is settled and takes longer when it keeps changing. |
 
 ## The network
 
-`nets/gen4.bin`: 768 inputs, mirrored so that the viewer's king is always
-on files a to d, a hidden layer of 256 for each side, and 8 output buckets by
+`nets/gen8.bin`: 768 inputs, mirrored so that the viewer's king is always
+on files a to d, a hidden layer of 768 for each side, and 8 output buckets by
 the number of pieces on the board.
 
-It was trained on 74 million positions from TabX's own games, played with a
-small fixed number of nodes per move, each labelled with the engine's search
-score and the game's result. The first round of games was played with a
-hand-written evaluation (the PeSTO piece-square tables); every later round
-with the network trained on the rounds before it. Data from other engines
-has never been used for it, and the next networks are made the same way,
-from more and more of TabX's own games.
+It was trained on 855 million positions from eight rounds of TabX's own
+games, played with a small fixed number of nodes per move, each position
+labelled with the engine's search score and the game's result. The first
+round of games was played with a hand-written evaluation (the PeSTO
+piece-square tables), every later round with the network trained on the
+rounds before it. No other engine's games, evaluations or networks were
+used.
 
 How a network is made (the commands assume the opening files and tools
 named below are in `tools/`):
@@ -128,7 +127,7 @@ named below are in `tools/`):
    ```
 
    `build.rs` compiles in the network named by `TABX_NET` (by default
-   `nets/gen4.bin`), with the hidden layer width and king bucket layout
+   `nets/gen8.bin`), with the hidden layer width and king bucket layout
    given; if they do not describe the file, the build fails.
 
 The engine also has commands to read the Lichess database of position

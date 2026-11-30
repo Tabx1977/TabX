@@ -10,6 +10,11 @@ on:
 
 jobs:
   test:
+    strategy:
+      matrix:
+        # Without AVX2 (x86-64-v2) the network runs on its SSE2 code, which
+        # the tests check as well.
+        level: [x86-64-v3, x86-64-v2]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,7 +22,7 @@ jobs:
         run: rustup update stable && rustup default stable
       - name: Tests
         env:
-          RUSTFLAGS: -C target-cpu=x86-64-v3
+          RUSTFLAGS: -C target-cpu=${{ matrix.level }}
         run: cargo test --release
 
   build:

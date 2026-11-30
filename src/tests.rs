@@ -438,6 +438,32 @@ fn accumulator_updates_match_refresh() {
     assert!(checked > 10_000);
 }
 
+/// The output layer's vector code (AVX2 or SSE2, whichever the build has)
+/// against plain arithmetic. `cargo test` checks the AVX2 version on a
+/// processor that has it; `RUSTFLAGS="-C target-cpu=x86-64-v2" cargo test`
+/// checks the SSE2 version.
+#[test]
+fn output_layer_matches_plain_arithmetic() {
+    use crate::nnue::{HIDDEN, screlu_dot, screlu_dot_plain};
+    let mut rng = Rng(0x0DD5_EED5_2468_1357);
+    // The largest sums, which the 32-bit lanes must hold: every value clamped
+    // to the top and every weight at the trainer's limit.
+    for weight in [127, -127] {
+        let (acc, weights) = ([i16::MAX; HIDDEN], [weight; HIDDEN]);
+        assert_eq!(screlu_dot(&acc, &weights), screlu_dot_plain(&acc, &weights));
+    }
+    for _ in 0..2000 {
+        let mut acc = [0i16; HIDDEN];
+        let mut weights = [0i16; HIDDEN];
+        for i in 0..HIDDEN {
+            // Values on both sides of the clamp, weights within the trainer's limit.
+            acc[i] = rng.below(1200) as i16 - 600;
+            weights[i] = rng.below(255) as i16 - 127;
+        }
+        assert_eq!(screlu_dot(&acc, &weights), screlu_dot_plain(&acc, &weights));
+    }
+}
+
 #[test]
 fn move_picker_yields_every_legal_move_once() {
     use crate::history::History;

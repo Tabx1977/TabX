@@ -11,7 +11,7 @@
 //!
 //! Squares are numbered a1 = 0, b1 = 1, ..., h8 = 63.
 //!
-//! The network is `nets/gen4.bin` unless the environment says otherwise:
+//! The network is `nets/gen8.bin` unless the environment says otherwise:
 //!
 //!     TABX_NET=nets/other.bin TABX_NET_HIDDEN=768 TABX_NET_LAYOUT=four cargo build --release
 //!
@@ -34,8 +34,8 @@ const KING_STEPS: [(i32, i32); 8] =
     [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)];
 
 /// The network compiled in when the environment names no other (see above).
-const DEFAULT_NET: &str = "nets/gen4.bin";
-const DEFAULT_HIDDEN: usize = 256;
+const DEFAULT_NET: &str = "nets/gen8.bin";
+const DEFAULT_HIDDEN: usize = 768;
 const DEFAULT_LAYOUT: &str = "single";
 /// King bucket of each king square on files a-d, rank 1 first, for the
 /// "four" layout: the corner, the rest of the back rank, the second rank, and
