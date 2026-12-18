@@ -24,6 +24,8 @@ jobs:
         env:
           RUSTFLAGS: -C target-cpu=${{ matrix.level }}
         run: cargo test --release
+      - name: Licence notices up to date
+        run: python3 scripts/third_party_licenses.py | diff THIRD-PARTY-LICENSES.txt -
 
   build:
     strategy:
@@ -65,6 +67,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -72,6 +77,9 @@ jobs:
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
+        # TabX's licence and the notices of the crates built into it go with
+        # the binaries.
         run: |
+          cp source/LICENSE source/THIRD-PARTY-LICENSES.txt dist/
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
             --title "TabX $GITHUB_REF_NAME" --generate-notes

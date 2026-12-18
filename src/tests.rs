@@ -1,8 +1,10 @@
-//! Correctness tests for the board representation and move generator.
+//! Correctness tests for the board representation and move generator, and
+//! for the use of endgame tablebases.
 //!
 //! Besides the classic perft positions, the generator is checked against an
-//! independent implementation (the `shakmaty` crate, a test-only dependency)
-//! on thousands of random positions, including Chess960 castling setups.
+//! independent implementation (the `shakmaty` crate, which the engine
+//! otherwise only uses to hand positions to the tablebase prober) on
+//! thousands of random positions, including Chess960 castling setups.
 
 use crate::attacks::*;
 use crate::movegen::*;
@@ -414,9 +416,12 @@ fn static_exchange_evaluation() {
 
 #[test]
 fn accumulator_updates_match_refresh() {
-    use crate::nnue::Accumulator;
+    use crate::nnue::{Accumulator, RefreshCache};
     let mut rng = Rng(0xACC0_ACC0_1357_2468);
     let mut checked = 0;
+    // One cache for all the games: rebuilds then start from positions of
+    // other games as well, with any number of pieces more or less.
+    let mut cache = RefreshCache::new();
     for _ in 0..200 {
         let mut pos = Position::frc(rng.below(960), rng.below(960));
         let mut acc = Accumulator::new(&pos);
@@ -427,7 +432,7 @@ fn accumulator_updates_match_refresh() {
             }
             let mv = list[rng.below(list.len())];
             let mut child = acc;
-            child.update(&acc, &pos, mv);
+            child.update(&acc, &pos, mv, &mut cache);
             pos.make_move(mv);
             assert!(child == Accumulator::new(&pos), "after {} to reach {}", mv.to_uci(true), pos.fen(true));
             assert_eq!(child.evaluate(&pos), crate::nnue::evaluate(&pos));
@@ -438,10 +443,167 @@ fn accumulator_updates_match_refresh() {
     assert!(checked > 10_000);
 }
 
+/// A king that changes bucket or crosses the mirror line has its side's half
+/// of the accumulator rebuilt, by way of the refresh cache, while the other
+/// half is updated as usual. Here the kings walk at random over the whole
+/// board, castling whenever they can, among a few other pieces: at every
+/// step the accumulator and the evaluation must be those of a fresh one, and
+/// both sides' kings must have been in every king bucket of the network
+/// built in.
+#[test]
+fn accumulator_follows_kings_across_buckets() {
+    use crate::nnue::{Accumulator, KING_BUCKET_COUNT, RefreshCache, king_bucket};
+    let starts = [
+        "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
+        "r3k2r/pp3ppp/8/8/8/8/PP3PPP/R3K2R w KQkq - 0 1",
+        "r3k2r/pp3ppp/8/8/8/8/PP3PPP/R3K2R b KQkq - 0 1",
+        "4k3/2n5/8/3p4/3P4/8/2N5/4K3 w - - 0 1",
+        "8/2b2k2/8/1p6/1P6/8/2B2K2/8 b - - 0 1",
+        "2r3k1/5ppp/8/8/8/8/5PPP/2R3K1 w - - 0 1",
+    ];
+    let mut rng = Rng(0x0C0F_FEE0_4B1D_2468);
+    let mut cache = RefreshCache::new();
+    let mut seen = [[false; KING_BUCKET_COUNT]; 2];
+    let (mut checked, mut bucket_changes, mut mirror_crossings, mut castles) = (0, 0, 0, 0);
+    for fen in starts {
+        let mut pos = Position::from_fen(fen).unwrap();
+        let mut acc = Accumulator::new(&pos);
+        for _ in 0..3000 {
+            for color in [Color::White, Color::Black] {
+                seen[color.idx()][king_bucket(color, pos.king_sq(color))] = true;
+            }
+            let list = legal_moves(&pos);
+            if list.is_empty() {
+                break;
+            }
+            let moves: Vec<Move> = list.iter().copied().collect();
+            let castling: Vec<Move> = moves.iter().copied().filter(|mv| mv.is_castle()).collect();
+            let king_moves: Vec<Move> = moves
+                .iter()
+                .copied()
+                .filter(|mv| pos.piece_on(mv.from()).piece_type() == PieceType::King)
+                .collect();
+            let mv = if !castling.is_empty() {
+                castling[rng.below(castling.len())]
+            } else if !king_moves.is_empty() && rng.below(8) != 0 {
+                king_moves[rng.below(king_moves.len())]
+            } else {
+                moves[rng.below(moves.len())]
+            };
+
+            let us = pos.stm();
+            let mut child = acc;
+            child.update(&acc, &pos, mv, &mut cache);
+            let mut next = pos;
+            next.make_move(mv);
+            let (from, to) = (pos.king_sq(us), next.king_sq(us));
+            if from != to {
+                bucket_changes += (king_bucket(us, from) != king_bucket(us, to)) as usize;
+                mirror_crossings += ((from.file() > 3) != (to.file() > 3)) as usize;
+                castles += mv.is_castle() as usize;
+            }
+            pos = next;
+            assert!(child == Accumulator::new(&pos), "after {} to reach {}", mv.to_uci(true), pos.fen(true));
+            assert_eq!(child.evaluate(&pos), crate::nnue::evaluate(&pos), "{}", pos.fen(true));
+            acc = child;
+            checked += 1;
+        }
+    }
+    eprintln!(
+        "{checked} moves, {bucket_changes} king moves to another of {KING_BUCKET_COUNT} buckets, \
+         {mirror_crossings} across the mirror line, {castles} castlings"
+    );
+    assert!(checked > 10_000);
+    assert!(mirror_crossings > 500 && castles >= 4);
+    if KING_BUCKET_COUNT > 1 {
+        assert!(bucket_changes > 500);
+    }
+    assert!(seen.iter().all(|side| side.iter().all(|&s| s)), "king buckets never visited: {seen:?}");
+}
+
+/// A layered network's vector code (AVX2, or SSE2 and SSSE3, whichever the
+/// build has) against plain arithmetic: the pairwise products of an
+/// accumulator, and the second layer's sums.
+#[cfg(layered)]
+#[test]
+fn layered_network_matches_plain_arithmetic() {
+    use crate::nnue::{HIDDEN, L1_WIDTH, Products, l1_sums, l1_sums_plain, pairwise, pairwise_plain};
+    let mut rng = Rng(0x1A7E_4ED0_2468_1357);
+    let both = |acc: &[i16; HIDDEN]| {
+        let (mut fast, mut plain) = ([0u8; HIDDEN / 2], [1u8; HIDDEN / 2]);
+        pairwise(acc, &mut fast);
+        pairwise_plain(acc, &mut plain);
+        assert_eq!(fast, plain);
+        fast
+    };
+    // The ends of the range: products of 127, and nothing below zero.
+    assert_eq!(both(&[i16::MAX; HIDDEN]), [127; HIDDEN / 2]);
+    assert_eq!(both(&[255; HIDDEN]), [127; HIDDEN / 2]);
+    assert_eq!(both(&[i16::MIN; HIDDEN]), [0; HIDDEN / 2]);
+    let mut mixed = [i16::MAX; HIDDEN];
+    mixed[HIDDEN / 2..].fill(i16::MIN);
+    assert_eq!(both(&mixed), [0; HIDDEN / 2]);
+    mixed.reverse();
+    assert_eq!(both(&mixed), [0; HIDDEN / 2]);
+    for _ in 0..2000 {
+        let mut acc = [0i16; HIDDEN];
+        for value in acc.iter_mut() {
+            // Values on both sides of the clipping.
+            *value = rng.below(1200) as i16 - 600;
+        }
+        both(&acc);
+    }
+
+    let mut weights = [[0i8; 4 * L1_WIDTH]; HIDDEN / 4];
+    // The largest sums: every input and every weight at its limit.
+    for weight in [127, -127] {
+        for group in weights.iter_mut() {
+            group.fill(weight);
+        }
+        let inputs = Products([127; HIDDEN]);
+        let sums = l1_sums(&inputs, &weights);
+        assert_eq!(sums, l1_sums_plain(&inputs, &weights));
+        assert_eq!(sums, [HIDDEN as i32 * 127 * weight as i32; L1_WIDTH]);
+    }
+    for round in 0..600 {
+        for group in weights.iter_mut() {
+            for weight in group.iter_mut() {
+                *weight = (rng.below(255) as i32 - 127) as i8;
+            }
+        }
+        // From no inputs at all to every one of them, with single ones in between.
+        let mut inputs = Products([0; HIDDEN]);
+        let density = round % 6;
+        for value in inputs.0.iter_mut() {
+            if rng.below(5) < density {
+                *value = rng.below(128) as u8;
+            }
+        }
+        if density == 0 && round > 0 {
+            inputs.0[rng.below(HIDDEN)] = 1 + rng.below(127) as u8;
+        }
+        assert_eq!(l1_sums(&inputs, &weights), l1_sums_plain(&inputs, &weights));
+    }
+
+    // The floating-point end, with the network's own weights: sums of every
+    // size, most of them where the second layer's outputs are not clipped.
+    use crate::nnue::{finish, finish_plain, layers_of};
+    for round in 0..40_000 {
+        let layers = layers_of(round % 8);
+        let mut sums = [0i32; L1_WIDTH];
+        let spread = [2_000, 10_000, 40_000, 1_000_000][round / 8 % 4];
+        for sum in sums.iter_mut() {
+            *sum = rng.below(2 * spread + 1) as i32 - spread as i32;
+        }
+        assert_eq!(finish(&sums, layers, 400), finish_plain(&sums, layers, 400));
+    }
+}
+
 /// The output layer's vector code (AVX2 or SSE2, whichever the build has)
 /// against plain arithmetic. `cargo test` checks the AVX2 version on a
 /// processor that has it; `RUSTFLAGS="-C target-cpu=x86-64-v2" cargo test`
 /// checks the SSE2 version.
+#[cfg(not(layered))]
 #[test]
 fn output_layer_matches_plain_arithmetic() {
     use crate::nnue::{HIDDEN, screlu_dot, screlu_dot_plain};
@@ -541,13 +703,14 @@ fn move_picker_yields_every_legal_move_once() {
 #[test]
 #[ignore]
 fn hot_path_timings() {
-    use crate::nnue::{Accumulator, Delta};
+    use crate::nnue::{Accumulator, Delta, RefreshCache};
     use std::hint::black_box;
     use std::time::Instant;
 
     let pos = Position::from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1").unwrap();
     let moves = legal_moves(&pos);
     let acc = Accumulator::new(&pos);
+    let mut cache = RefreshCache::new();
     let n = 2_000_000u32;
 
     let start = Instant::now();
@@ -562,7 +725,7 @@ fn hot_path_timings() {
     for i in 0..n {
         let mv = moves[i as usize % moves.len()];
         let delta = Delta::from_move(black_box(&pos), mv);
-        child.apply(black_box(&acc), &delta, &pos);
+        child.apply(black_box(&acc), &delta, &pos, &mut cache);
     }
     println!("delta + apply:   {:6.1} ns", start.elapsed().as_nanos() as f64 / n as f64);
 
@@ -595,4 +758,576 @@ fn hot_path_timings() {
     }
     println!("see_ge:          {:6.1} ns", start.elapsed().as_nanos() as f64 / n as f64);
     black_box(sum);
+}
+
+/// The table holds what is stored in it and nothing else, at every size, also
+/// after it was cleared or made anew; and where huge pages are asked for, a
+/// table that is large enough for one starts on the boundary of one.
+#[test]
+fn transposition_table_at_every_size() {
+    use crate::tt::{Bound, TranspositionTable};
+    let mut rng = Rng(0x7AB1E);
+    let mut table = TranspositionTable::new(1);
+    for megabytes in [1, 2, 3, 16, 5, 1, 64] {
+        table.resize(megabytes);
+        let (start, clusters) = table.memory();
+        assert_eq!(clusters, megabytes * 1024 * 1024 / 32);
+        if cfg!(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))) && megabytes >= 2 {
+            assert_eq!(start % (2 << 20), 0, "{megabytes} MB");
+        }
+        assert_eq!(table.hashfull(), 0);
+        // Fewer positions than a hundredth of the slots, so that hardly any is pushed out by another.
+        let hashes: Vec<u64> = (0..clusters / 100).map(|_| rng.next()).collect();
+        assert!(hashes.iter().all(|&hash| table.probe(hash).is_none()), "{megabytes} MB: a new table is not empty");
+        // What is stored for each of them: a move, a score and a depth.
+        let stored = |i: usize| (Move(1 + i as u16 % 4000), i as i32 % 2000 - 1000, 1 + i as i32 % 60);
+        for (i, &hash) in hashes.iter().enumerate() {
+            let (mv, score, depth) = stored(i);
+            table.store(hash, mv, score, 7, depth, Bound::Exact, false);
+        }
+        let is_there = |(i, &hash): (usize, &u64)| {
+            let (mv, score, depth) = stored(i);
+            table.probe(hash).is_some_and(|e| e.mv == mv && e.score == score && e.eval == 7 && e.depth == depth)
+        };
+        let found = hashes.iter().enumerate().filter(|&at| is_there(at)).count();
+        assert!(found * 100 >= hashes.len() * 99, "{megabytes} MB: {found} of {} entries found", hashes.len());
+        table.clear();
+        assert!(hashes.iter().all(|&hash| table.probe(hash).is_none()), "{megabytes} MB: not empty after clearing");
+    }
+}
+
+// ------------------------------------------------------------ tablebases
+
+/// The Syzygy tables for the tests: the directory `TABX_SYZYGY` names, or
+/// else `tools/syzygy/3-4-5` in the repository (the 3-4-5 piece set, which
+/// is not part of it). `None`, with a note, if there are none, and the tests
+/// that need them pass without checking anything.
+fn test_tablebases() -> Option<crate::tablebase::Tablebases> {
+    let dir = std::env::var("TABX_SYZYGY")
+        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/tools/syzygy/3-4-5").to_string());
+    if !std::path::Path::new(&dir).is_dir() {
+        eprintln!("skipped: no Syzygy tables in {dir} (TABX_SYZYGY can name another directory)");
+        return None;
+    }
+    let tables = crate::tablebase::Tablebases::load(&dir, &mut |_| {});
+    assert!(tables.as_ref().is_some_and(|t| t.max_pieces() == 5), "{dir} does not have the 3-4-5 piece tables");
+    tables
+}
+
+/// The value of the position after `mv` for the side that played it, by the
+/// tables (5-valued, as after a capture or pawn move), a mate or stalemate
+/// included.
+fn wdl_after(tables: &crate::tablebase::Tablebases, pos: &Position, mv: Move) -> i32 {
+    let mut child = *pos;
+    child.make_move(mv);
+    if legal_moves(&child).is_empty() {
+        return if child.in_check() { 2 } else { 0 };
+    }
+    -tables.probe_wdl(&child).unwrap_or_else(|| panic!("no value for {}", child.fen(false)))
+}
+
+#[test]
+fn tablebase_probes_of_known_positions() {
+    let Some(tables) = test_tablebases() else { return };
+    let wdl = |fen: &str| tables.probe_wdl(&Position::from_fen(fen).unwrap());
+    let dtz = |fen: &str| tables.probe_dtz(&Position::from_fen(fen).unwrap());
+    // King and queen against king, either side to move.
+    assert_eq!(wdl("8/8/8/8/8/2k5/8/KQ6 w - - 0 1"), Some(2));
+    assert_eq!(wdl("8/8/8/8/8/2k5/8/KQ6 b - - 0 1"), Some(-2));
+    // Bishop and knight win, rook against rook is a draw, bare kings too.
+    assert_eq!(wdl("8/8/8/4k3/8/8/8/KBN5 w - - 0 1"), Some(2));
+    assert_eq!(wdl("8/8/4k3/8/8/2K5/R7/7r w - - 0 1"), Some(0));
+    assert_eq!(wdl("8/8/8/8/8/8/8/K6k w - - 0 1"), Some(0));
+    // Two bishops against a pawn about to promote: Black loses unless it
+    // promotes to a knight, and then the fifty-move rule saves it.
+    assert_eq!(wdl("8/6B1/8/8/B7/8/K1pk4/8 b - - 0 1"), Some(-1));
+    // After the knight promotion: a win that the fifty-move rule spoils.
+    assert_eq!(wdl("8/6B1/8/8/B7/8/K2k4/2n5 w - - 0 1"), Some(1));
+    // Distances to zeroing: a mated side has -1, a quick win little more
+    // than its mate, a cursed win over 100.
+    assert_eq!(dtz("k7/1Q6/1K6/8/8/8/8/8 b - - 0 1"), Some(-1));
+    let quick = dtz("8/8/8/8/8/2k5/8/KQ6 w - - 0 1").unwrap();
+    assert!((1..=30).contains(&quick), "{quick}");
+    let cursed = dtz("8/6B1/8/8/B7/8/K2k4/2n5 w - - 0 1").unwrap();
+    assert!(cursed > 100, "{cursed}");
+    // Not probed: castling rights, and more pieces than the tables have.
+    assert_eq!(wdl("r3k3/8/8/8/8/8/8/4K3 b q - 0 1"), None);
+    assert_eq!(wdl("r3k3/8/8/8/8/8/8/4K3 b - - 0 1"), Some(2));
+    assert_eq!(wdl("4k3/p7/8/7r/8/5Q2/8/3KN3 w - - 0 1"), None);
+}
+
+/// The score the search gives a tablebase result, with and without the
+/// fifty-move rule.
+#[test]
+fn tablebase_scores() {
+    use crate::search::{MATE_BOUND, TB_VALUE, TB_WIN_BOUND, wdl_score};
+    use crate::tt::Bound;
+    let draw = 3;
+    assert_eq!(wdl_score(2, true, 7, draw), (TB_VALUE - 7, Bound::Lower));
+    assert_eq!(wdl_score(-2, true, 7, draw), (-(TB_VALUE - 7), Bound::Upper));
+    assert_eq!(wdl_score(0, true, 7, draw), (draw, Bound::Exact));
+    // Cursed wins and blessed losses: draws by the rule, else wins and losses.
+    assert_eq!(wdl_score(1, true, 7, draw), (draw + 2, Bound::Exact));
+    assert_eq!(wdl_score(-1, true, 7, draw), (draw - 2, Bound::Exact));
+    assert_eq!(wdl_score(1, false, 7, draw), (TB_VALUE - 7, Bound::Lower));
+    assert_eq!(wdl_score(-1, false, 7, draw), (-(TB_VALUE - 7), Bound::Upper));
+    assert_eq!(wdl_score(0, false, 7, draw), (draw, Bound::Exact));
+    // The band lies above every evaluation and below every mate, at any ply.
+    for ply in 0..crate::search::MAX_PLY {
+        let (score, _) = wdl_score(2, true, ply, 0);
+        assert!((TB_WIN_BOUND..MATE_BOUND).contains(&score));
+    }
+    const { assert!(TB_WIN_BOUND > 30_000 + 192 + 900 + 350, "an evaluation and the margins added to it") };
+}
+
+/// Thousands of random positions of up to five pieces: the value the
+/// tables give each (win, draw or loss, the fifty-move rule aside) must be
+/// the best of the values of its moves, which the search finds by probing
+/// the positions after them, from smaller tables after captures. This
+/// checks the tables and how positions are handed to the prober, en passant
+/// captures included, against each other.
+#[test]
+fn tablebase_values_agree_with_their_moves() {
+    let Some(tables) = test_tablebases() else { return };
+    let mut rng = Rng(0x7AB1_EBA5_E5EE_D123);
+    let (mut checked, mut with_en_passant, mut decisive) = (0, 0, 0);
+    while checked < 4000 {
+        // Two kings and one to three other pieces anywhere, pawns not on the
+        // first or last rank. Every fourth position starts with a pawn that
+        // can move two squares next to an enemy pawn that can then take it
+        // en passant, and the pawn moves.
+        let mut board = [None; 64];
+        let white = rng.below(2) == 0;
+        let (us, them) = if white { (Color::White, Color::Black) } else { (Color::Black, Color::White) };
+        let mut double_push = None;
+        if checked % 4 == 0 {
+            let file = rng.below(8);
+            let beside = if file == 0 || (file < 7 && rng.below(2) == 0) { file + 1 } else { file - 1 };
+            let (from, to, enemy) = if white { (8 + file, 24 + file, 24 + beside) } else { (48 + file, 32 + file, 32 + beside) };
+            board[from] = Some(Piece::new(us, PieceType::Pawn));
+            board[enemy] = Some(Piece::new(them, PieceType::Pawn));
+            double_push = Some((Square(from as u8), Square(to as u8)));
+        }
+        let mut pieces = vec![Piece::new(Color::White, PieceType::King), Piece::new(Color::Black, PieceType::King)];
+        let others = board.iter().filter(|p| p.is_some()).count();
+        for _ in 0..1 + rng.below(3 - others.min(2)) {
+            let pt = [PieceType::Pawn, PieceType::Pawn, PieceType::Knight, PieceType::Bishop, PieceType::Rook, PieceType::Queen]
+                [rng.below(6)];
+            pieces.push(Piece::new(if rng.below(2) == 0 { Color::White } else { Color::Black }, pt));
+        }
+        for piece in pieces {
+            loop {
+                let sq = rng.below(64);
+                let back_rank = !(8..56).contains(&sq);
+                if board[sq].is_none() && !(piece.piece_type() == PieceType::Pawn && back_rank) {
+                    board[sq] = Some(piece);
+                    break;
+                }
+            }
+        }
+        let mut fen = String::new();
+        for rank in (0..8).rev() {
+            let mut empty = 0;
+            for file in 0..8 {
+                match board[rank * 8 + file] {
+                    None => empty += 1,
+                    Some(piece) => {
+                        if empty > 0 {
+                            fen.push_str(&empty.to_string());
+                            empty = 0;
+                        }
+                        fen.push(piece.to_char());
+                    }
+                }
+            }
+            if empty > 0 {
+                fen.push_str(&empty.to_string());
+            }
+            if rank > 0 {
+                fen.push('/');
+            }
+        }
+        fen.push_str(if white { " w - - 0 1" } else { " b - - 0 1" });
+        let Ok(mut pos) = Position::from_fen(&fen) else { continue };
+        if let Some((from, to)) = double_push {
+            let Some(&mv) = legal_moves(&pos).iter().find(|mv| mv.from() == from && mv.to() == to) else { continue };
+            pos.make_move(mv);
+        }
+        let moves = legal_moves(&pos);
+        if moves.is_empty() {
+            continue;
+        }
+        // The prober sees the same moves.
+        use shakmaty::Position as _;
+        let chess = crate::tablebase::to_chess(&pos).unwrap_or_else(|| panic!("not converted: {}", pos.fen(false)));
+        assert_eq!(chess.legal_moves().len(), moves.len(), "moves of {}", pos.fen(false));
+
+        let value = tables.probe_wdl(&pos).unwrap_or_else(|| panic!("no value for {}", pos.fen(false))).signum();
+        let best = moves.iter().map(|&mv| wdl_after(&tables, &pos, mv).signum()).max().unwrap();
+        assert_eq!(value, best, "{}", pos.fen(false));
+        with_en_passant += (pos.ep() != Square::NONE) as usize;
+        decisive += (value != 0) as usize;
+        checked += 1;
+    }
+    eprintln!("{checked} positions, {with_en_passant} with en passant, {decisive} won or lost");
+    assert!(with_en_passant >= 50 && decisive >= 1000, "{with_en_passant} {decisive}");
+}
+
+/// Searches `fen` to `depth` with the tables and `threads` threads.
+fn search_with_tables(
+    tables: Option<crate::tablebase::Tablebases>,
+    settings: crate::tablebase::Settings,
+    fen: &str,
+    depth: i32,
+    threads: usize,
+) -> (crate::search::SearchResult, u64) {
+    use crate::search::{self, Limits, Report, Shared, ThreadData};
+    use std::sync::atomic::Ordering;
+    let mut shared = Shared::new(16);
+    shared.tablebases = tables;
+    shared.tb_settings = settings;
+    let mut threads: Vec<ThreadData> = (0..threads).map(|_| ThreadData::new()).collect();
+    let mut limits = Limits::new();
+    limits.depth = depth;
+    let report = Report { chess960: false, print: false, multipv: 1 };
+    let pos = Position::from_fen(fen).unwrap();
+    let result = search::run(&shared, &mut threads, &pos, &[], &limits, report);
+    (result, shared.tb_hits.load(Ordering::Relaxed))
+}
+
+/// At a root in the tables the search keeps the result the tables promise:
+/// it does not throw a win away, also not by taking the last pawn of a king
+/// and two knights against king and pawn, which a search without the tables
+/// likes to do here; and it does not lose a draw.
+#[test]
+fn tablebase_root_keeps_the_result() {
+    let Some(tables) = test_tablebases() else { return };
+    let positions = [
+        // Wins, some where taking the pawn would draw.
+        "K7/p1N3N1/8/8/8/8/8/1k6 w - - 0 1",
+        "2k5/8/3K4/3NN3/5p2/8/8/8 w - - 0 1",
+        "7K/k7/8/5p2/8/4N2N/8/8 w - - 0 1",
+        "8/8/4N3/5K2/2p4k/8/N7/8 w - - 0 1",
+        "8/8/8/8/8/2k5/8/KQ6 w - - 0 1",
+        "8/8/8/4k3/8/8/8/KBN5 w - - 0 1",
+        // Draws that some moves lose.
+        "8/k5p1/4N3/8/2K5/8/2N5/8 b - - 0 1",
+        "4R3/8/8/8/7K/4P3/7k/6r1 b - - 0 1",
+        "8/4p3/1N4N1/7K/8/8/8/3k4 b - - 0 1",
+        "8/8/4k3/8/8/2K5/R7/7r w - - 0 1",
+    ];
+    for (i, fen) in positions.into_iter().enumerate() {
+        let pos = Position::from_fen(fen).unwrap();
+        let expected = tables.probe_wdl(&pos).unwrap();
+        let tables = test_tablebases().unwrap();
+        let threads = 1 + i % 2;
+        let (result, _) = search_with_tables(Some(tables), crate::tablebase::Settings::DEFAULT, fen, 10, threads);
+        let kept = wdl_after(&test_tablebases().unwrap(), &pos, result.best_move);
+        assert_eq!(kept, expected, "{} in {fen}", result.best_move.to_uci(false));
+    }
+}
+
+/// Inside the search, positions after a capture into the tables are probed:
+/// here the queen takes a rook and the rest is a won ending of five pieces,
+/// as many as the largest tables have. The win is found at once, one ply
+/// from the root, and keeps that distance.
+#[test]
+fn tablebase_probes_inside_the_search() {
+    use crate::search::{TB_VALUE, TB_WIN_BOUND};
+    use crate::tablebase::Settings;
+    if test_tablebases().is_none() {
+        return;
+    }
+    let fen = "4k3/p7/8/7r/8/5Q2/8/3KN3 w - - 0 1";
+    for depth in [2, 8] {
+        let (result, hits) = search_with_tables(test_tablebases(), Settings::DEFAULT, fen, depth, 1);
+        assert!(hits > 0, "depth {depth}");
+        assert_eq!(result.score, TB_VALUE - 1, "depth {depth}");
+        assert_eq!(result.best_move.to_uci(false), "f3h5", "depth {depth}");
+    }
+    // No probes with the limit at 0, nor without the tables.
+    let no_probes = Settings { probe_limit: 0, ..Settings::DEFAULT };
+    let (result, hits) = search_with_tables(test_tablebases(), no_probes, fen, 8, 1);
+    assert!(hits == 0 && result.score < TB_WIN_BOUND, "{hits} {}", result.score);
+    let (result, hits) = search_with_tables(None, Settings::DEFAULT, fen, 8, 1);
+    assert!(hits == 0 && result.score < TB_WIN_BOUND, "{hits} {}", result.score);
+}
+
+/// The ranking of the root moves, with and without the fifty-move rule, and
+/// from the WDL tables alone.
+#[test]
+fn tablebase_root_ranking() {
+    use crate::search::TB_VALUE;
+    use crate::tablebase::{Settings, Tablebases, rank_root_moves};
+    let Some(tables) = test_tablebases() else { return };
+    let rank = |tables: &Tablebases, fen: &str, rule50: bool| {
+        let settings = Settings { rule50, ..Settings::DEFAULT };
+        rank_root_moves(Some(tables), settings, &Position::from_fen(fen).unwrap(), &[])
+    };
+    let half_pawn = crate::search::from_centipawns(50);
+
+    // A win: the ranking decides, the search need not probe.
+    let tb = rank(&tables, "8/8/8/8/8/2k5/8/KQ6 w - - 0 1", true);
+    assert!(tb.root_in_tb && tb.cardinality == 0);
+    assert_eq!(tb.moves[0].score, TB_VALUE);
+    assert!(tb.moves.windows(2).all(|pair| pair[0].rank >= pair[1].rank));
+    // The blessed loss: only the knight promotion saves Black, by the rule.
+    let blessed = "8/6B1/8/8/B7/8/K1pk4/8 b - - 0 1";
+    let tb = rank(&tables, blessed, true);
+    assert_eq!(tb.moves[0].mv.to_uci(false), "c2c1n");
+    assert!(tb.moves[0].score < 0 && tb.moves[0].score >= -half_pawn, "{}", tb.moves[0].score);
+    assert!(tb.moves[1].rank < tb.moves[0].rank && tb.moves[1].score == -TB_VALUE);
+    assert_eq!(rank(&tables, blessed, false).moves[0].score, -TB_VALUE);
+    // The cursed win after it.
+    let cursed = "8/6B1/8/8/B7/8/K2k4/2n5 w - - 0 1";
+    let tb = rank(&tables, cursed, true);
+    assert!(tb.moves[0].score > 0 && tb.moves[0].score <= half_pawn, "{}", tb.moves[0].score);
+    assert_eq!(rank(&tables, cursed, false).moves[0].score, TB_VALUE);
+    // A win with 80 plies gone without a capture or pawn move is still one if
+    // it can be completed in time, and its moves are told apart by the time it takes.
+    let tb = rank(&tables, "8/8/8/8/8/2k5/8/KQ6 w - - 80 41", true);
+    assert_eq!(tb.moves[0].score, TB_VALUE);
+    // At 90 there is no longer time to mate: a win spoiled by the rule. At
+    // 99 every move completes the hundred plies, and all of them draw.
+    let tb = rank(&tables, "8/8/8/8/8/2k5/8/KQ6 w - - 90 46", true);
+    assert!(tb.moves[0].score > 0 && tb.moves[0].score <= half_pawn, "{}", tb.moves[0].score);
+    let tb = rank(&tables, "8/8/8/8/8/2k5/8/KQ6 w - - 99 50", true);
+    assert!(tb.moves.iter().all(|m| m.rank == 0 && m.score == 0), "{tb:?}");
+    // Bishop and knight: with three or four pieces and neither queen nor rook
+    // the moves are ranked by their distance to mate, the shortest first. At
+    // 60 the mate takes too long.
+    let kbnk = "8/8/8/4k3/8/8/8/KBN5 w - - 0 1";
+    let tb = rank(&tables, kbnk, true);
+    let root = Position::from_fen(kbnk).unwrap();
+    let child_dtz = |mv: Move| {
+        let mut child = root;
+        child.make_move(mv);
+        tables.probe_dtz(&child).unwrap()
+    };
+    let winning: Vec<_> = tb.moves.iter().filter(|m| wdl_after(&tables, &root, m.mv) == 2).collect();
+    assert!(winning.windows(2).any(|pair| pair[0].rank > pair[1].rank), "{tb:?}");
+    let shortest = winning.iter().map(|m| child_dtz(m.mv)).max().unwrap();
+    assert_eq!(child_dtz(tb.moves[0].mv), shortest);
+    let tb = rank(&tables, "8/8/8/4k3/8/8/8/KBN5 w - - 60 31", true);
+    assert!(tb.moves[0].score > 0 && tb.moves[0].score <= half_pawn, "{}", tb.moves[0].score);
+    // A win the rule spoils is never reported as a draw, also when the
+    // count is nearly used up (two knights against a pawn, spoilt at any count).
+    for count in [0, 62, 90] {
+        let tb = rank(&tables, &format!("8/8/8/2k5/3p4/8/5NN1/2K5 w - - {count} 70"), true);
+        assert!(tb.moves[0].score > 0 && tb.moves[0].score <= half_pawn, "{count}: {}", tb.moves[0].score);
+    }
+    // Castling rights, or too many pieces: the root is not in the tables.
+    assert!(!rank(&tables, "r3k3/8/8/8/8/8/8/4K3 b q - 0 1", true).root_in_tb);
+    let tb = rank(&tables, "4k3/p7/8/7r/8/5Q2/8/3KN3 w - - 0 1", true);
+    assert!(!tb.root_in_tb && tb.cardinality == 5 && tb.probe_depth == 0);
+
+    // With the WDL tables only, the moves are ranked by them, and a win
+    // still needs the probes in the search to be converted.
+    #[cfg(unix)]
+    {
+        let dir = std::env::temp_dir().join(format!("tabx-wdl-only-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = std::env::var("TABX_SYZYGY")
+            .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/tools/syzygy/3-4-5").to_string());
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "rtbw") {
+                std::os::unix::fs::symlink(&path, dir.join(path.file_name().unwrap())).unwrap();
+            }
+        }
+        let wdl_only = Tablebases::load(dir.to_str().unwrap(), &mut |_| {}).unwrap();
+        let tb = rank(&wdl_only, "8/8/8/8/8/2k5/8/KQ6 w - - 0 1", true);
+        assert!(tb.root_in_tb && tb.cardinality == 5, "{tb:?}");
+        assert_eq!(tb.moves[0].score, TB_VALUE);
+        let root = Position::from_fen("8/8/8/8/8/2k5/8/KQ6 w - - 0 1").unwrap();
+        let winning: Vec<_> = tb.moves.iter().take_while(|m| m.rank == tb.moves[0].rank).collect();
+        assert!(winning.len() >= 10);
+        assert!(winning.iter().all(|m| wdl_after(&tables, &root, m.mv) == 2));
+        // A drawn root: the search does not probe.
+        assert_eq!(rank(&wdl_only, "8/8/4k3/8/8/2K5/R7/7r w - - 0 1", true).cardinality, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Mate and tablebase scores in the transposition table are relative to the
+/// node they were found in, and a result further away than the fifty-move
+/// count of the node leaves room for is no longer decisive. For mates that
+/// holds only while tables are loaded (see `score_from_tt`).
+#[test]
+fn decisive_scores_in_the_transposition_table() {
+    use crate::search::{MATE, TB_VALUE, TB_WIN_BOUND, score_from_tt, score_to_tt};
+    // A tablebase win found 10 plies from the root, 30 plies from the probe:
+    // 20 plies from the node that stores it.
+    let stored = score_to_tt(TB_VALUE - 30, 10);
+    assert_eq!(stored, TB_VALUE - 20);
+    assert_eq!(score_to_tt(-(TB_VALUE - 30), 10), -stored);
+    for mates_too in [false, true] {
+        // Read 4 plies from the root, with time enough left.
+        assert_eq!(score_from_tt(stored, 4, 0, mates_too), TB_VALUE - 24);
+        assert_eq!(score_from_tt(-stored, 4, 0, mates_too), -(TB_VALUE - 24));
+        assert_eq!(score_from_tt(stored, 4, 80, mates_too), TB_VALUE - 24);
+        // 20 plies do not fit in what is left of the hundred.
+        assert_eq!(score_from_tt(stored, 4, 81, mates_too), TB_WIN_BOUND - 1);
+        assert_eq!(score_from_tt(-stored, 4, 81, mates_too), -TB_WIN_BOUND + 1);
+    }
+    // The same for a mate 20 plies from the node, with tables loaded only.
+    let mate = score_to_tt(MATE - 30, 10);
+    assert_eq!(mate, MATE - 20);
+    assert_eq!(score_from_tt(mate, 4, 81, false), MATE - 24);
+    assert_eq!(score_from_tt(-mate, 4, 81, false), -(MATE - 24));
+    assert_eq!(score_from_tt(mate, 4, 80, true), MATE - 24);
+    assert_eq!(score_from_tt(mate, 4, 81, true), TB_WIN_BOUND - 1);
+    assert_eq!(score_from_tt(-mate, 4, 81, true), -TB_WIN_BOUND + 1);
+    // Anything else is stored as it is.
+    for score in [0, 1234, -1234, TB_WIN_BOUND - 1, -TB_WIN_BOUND + 1] {
+        assert_eq!(score_to_tt(score, 9), score);
+        assert_eq!(score_from_tt(score, 9, 99, true), score);
+    }
+}
+
+/// Searches `fen` to `depth` with one thread and the shared state `shared`
+/// (its tables, settings and transposition table), `contempt` and the
+/// positions of the game before it.
+fn search_shared(
+    shared: &crate::search::Shared,
+    threads: &mut [crate::search::ThreadData],
+    fen: &str,
+    game_keys: &[u64],
+    depth: i32,
+    contempt: i32,
+) -> crate::search::SearchResult {
+    use crate::search::{self, Limits, Report};
+    let mut limits = Limits::new();
+    limits.depth = depth;
+    limits.contempt = contempt;
+    let report = Report { chess960: false, print: false, multipv: 1 };
+    // As the UCI loop does: the previous search left the stop flag set.
+    shared.stop.store(false, std::sync::atomic::Ordering::SeqCst);
+    search::run(shared, threads, &Position::from_fen(fen).unwrap(), game_keys, &limits, report)
+}
+
+/// What the probes inside the search score, in positions of six pieces
+/// whose moves lead into the tables.
+#[test]
+fn tablebase_probe_scores_in_the_search() {
+    use crate::search::{Shared, TB_VALUE, TB_WIN_BOUND, ThreadData, from_centipawns};
+    use crate::tablebase::Settings;
+    let Some(tables) = test_tablebases() else { return };
+    let mut shared = Shared::new(16);
+    shared.tablebases = Some(tables);
+    let mut threads = [ThreadData::new()];
+    let mut search = |shared: &mut Shared, rule50: bool, fen: &str, depth: i32, contempt: i32| {
+        shared.tb_settings = Settings { rule50, ..Settings::DEFAULT };
+        shared.tt.clear();
+        search_shared(shared, &mut threads, fen, &[], depth, contempt)
+    };
+
+    // Black must take the queen, and the rooks then win: a win the probe
+    // finds one ply from the root, for the side to move there. In a
+    // principal variation the search keeps it while it looks for a mate.
+    let forced = "7k/8/8/r6Q/8/1K6/8/5RR1 b - - 0 1";
+    for depth in [2, 3] {
+        let result = search(&mut shared, true, forced, depth, 0);
+        assert_eq!(result.score, -(TB_VALUE - 1), "depth {depth}");
+    }
+
+    // Taking the queen leaves a win that the fifty-move rule spoils (Black
+    // promotes to a knight): a draw by the rule, a win without it.
+    let cursed = "7B/6q1/8/8/B7/8/K1pk4/8 w - - 0 1";
+    for depth in [2, 4] {
+        let result = search(&mut shared, true, cursed, depth, 0);
+        assert_eq!(result.best_move.to_uci(false), "h8g7");
+        assert!(result.score.abs() <= from_centipawns(5), "depth {depth}: {}", result.score);
+        let result = search(&mut shared, false, cursed, depth, 0);
+        assert_eq!(result.best_move.to_uci(false), "h8g7");
+        assert_eq!(result.score, TB_VALUE - 1, "depth {depth}");
+    }
+
+    // White must take the queen, and rook and pawn against rook is a draw,
+    // worth the contempt like every draw.
+    let drawn = "1k4r1/8/8/8/R6q/8/P7/7K w - - 0 1";
+    let contempt = from_centipawns(20);
+    for depth in [2, 4] {
+        assert_eq!(search(&mut shared, true, drawn, depth, contempt).score, -contempt, "depth {depth}");
+    }
+
+    // Castling rights keep the root out of the tables, so the search probes;
+    // but only right after a capture or pawn move. Here every king move
+    // leaves rook and rook against king, a win by the tables, yet with 95
+    // plies gone the fifty-move rule comes first.
+    let late = "8/8/8/3k4/8/8/8/R3K2R w KQ - 95 100";
+    for depth in [4, 8] {
+        let result = search(&mut shared, true, late, depth, 0);
+        assert!(result.score < TB_WIN_BOUND, "depth {depth}: {}", result.score);
+    }
+}
+
+/// The game before the root counts: a threefold repetition draws, and a
+/// position that occurred before makes the side that wins hurry.
+#[test]
+fn tablebase_root_and_the_game_history() {
+    use crate::search::{Shared, TB_VALUE, ThreadData};
+    use crate::tablebase::{Settings, rank_root_moves};
+    let Some(tables) = test_tablebases() else { return };
+    // The queen and the king go back and forth.
+    let mut pos = Position::from_fen("8/8/8/8/8/5k2/8/KQ6 w - - 0 1").unwrap();
+    let mut keys = Vec::new();
+    let play = |pos: &mut Position, keys: &mut Vec<u64>, moves: &[&str]| {
+        for text in moves {
+            keys.push(pos.hash());
+            let mv = parse_uci_move(pos, text).unwrap();
+            pos.make_move(mv);
+        }
+    };
+
+    // White to move in the starting position again: the wins rank lower
+    // than sure wins, ordered by how long they take, so that the search
+    // makes progress. They still are wins.
+    play(&mut pos, &mut keys, &["b1b2", "f3f4", "b2b1", "f4f3"]);
+    let fresh = rank_root_moves(Some(&tables), Settings::DEFAULT, &pos, &[]);
+    let repeated = rank_root_moves(Some(&tables), Settings::DEFAULT, &pos, &keys);
+    assert!(repeated.moves[0].rank < fresh.moves[0].rank, "{repeated:?}");
+    assert_eq!(repeated.moves[0].score, TB_VALUE);
+
+    // Black to move, and Kf3 repeats the position for the third time: the
+    // only move that does not lose.
+    play(&mut pos, &mut keys, &["b1b2", "f3f4", "b2b1"]);
+    let tb = rank_root_moves(Some(&tables), Settings::DEFAULT, &pos, &keys);
+    assert_eq!(tb.moves[0].mv.to_uci(false), "f4f3");
+    assert_eq!((tb.moves[0].rank, tb.moves[0].score), (0, 0));
+    assert!(tb.moves[1..].iter().all(|m| m.score == -TB_VALUE), "{tb:?}");
+    let mut shared = Shared::new(16);
+    shared.tablebases = Some(tables);
+    let mut threads = [ThreadData::new()];
+    // The search agrees; from depth 2 on it sees the repetition itself (the
+    // quiescence search at depth 1 does not look for repetitions).
+    for depth in [1, 2, 6] {
+        let result = search_shared(&shared, &mut threads, &pos.fen(false), &keys, depth, 0);
+        assert_eq!(result.best_move.to_uci(false), "f4f3", "depth {depth}");
+        assert!(depth == 1 || result.score == 0, "depth {depth}: {}", result.score);
+    }
+}
+
+/// A mate found for a position with a low fifty-move count does not hold
+/// when the same position comes back with a high one. Searched first at 0,
+/// then at 96, Black has to see that only Qd4+ still wins: after the
+/// rook check Ra3+ White gets away with Kb4 until the count runs out. The
+/// limit of four pieces stands in for a root with more pieces than the
+/// tables.
+#[test]
+fn tablebase_mates_from_a_lower_count() {
+    use crate::search::{Shared, ThreadData};
+    use crate::tablebase::Settings;
+    let Some(tables) = test_tablebases() else { return };
+    let mut shared = Shared::new(16);
+    shared.tablebases = Some(tables);
+    shared.tb_settings = Settings { probe_limit: 4, ..Settings::DEFAULT };
+    let mut threads = [ThreadData::new()];
+    for count in [0, 96] {
+        let fen = format!("7k/8/1R6/4q3/K7/3r4/8/8 b - - {count} 60");
+        let result = search_shared(&shared, &mut threads, &fen, &[], 9, 0);
+        if count == 96 {
+            assert_eq!(result.best_move.to_uci(false), "e5d4");
+        }
+    }
 }

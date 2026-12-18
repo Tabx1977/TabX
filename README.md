@@ -8,7 +8,8 @@ TabX has no graphical interface. Load it in any chess GUI that speaks UCI
 (Cute Chess, En Croissant, Nibbler, Arena, BanksiaGUI, ...) or drive it from
 the command line. Standard chess and Chess960 are both supported.
 
-The engine is young: 1.0 is its first release meant for rating lists.
+The engine is young: 1.0 was its first release meant for rating lists, and 1.1
+is the second, with a larger network and Syzygy endgame tablebases.
 
 ## Getting it
 
@@ -20,7 +21,7 @@ Linux, in two builds each:
 | `x86-64-v3` | any x86-64 CPU with AVX2 (Intel since 2013, AMD since 2015): the fast one |
 | `x86-64-v2` | older x86-64 CPUs (SSE4.2 and POPCNT) |
 
-To build it yourself you need a recent stable Rust (1.88 or newer; `rustup`
+To build it yourself you need a recent stable Rust (1.97 or newer; `rustup`
 installs it):
 
 ```
@@ -57,6 +58,10 @@ UCI options:
 | `Contempt`     | 0       | Centipawns by which the engine thinks a draw worse than a level game: with a positive value it plays on where it could repeat moves |
 | `UCI_Opponent` | empty   | Set by GUIs: the opponent's title, rating, kind and name. With `Own Rating` it sets the contempt |
 | `Own Rating`   | 0       | The engine's own rating on the opponent's scale. If both ratings are known, the contempt grows by 15 centipawns for every 100 points the engine is ahead, up to 40, and a draw is welcome by up to 15 if it is behind |
+| `SyzygyPath`   | empty   | Directories with Syzygy endgame tablebases (the `.rtbw` and `.rtbz` files), separated by `:` (`;` on Windows). No tables come with the engine: which ones to use and where to keep them is up to the user. The engine reports how many files it found; the search's `info` lines then count the positions it looked up (`tbhits`). The path is read as UTF-8: with a GUI that sends another encoding, keep it to plain ASCII characters |
+| `SyzygyProbeDepth` | 1   | Positions with exactly `SyzygyProbeLimit` pieces are looked up only this many plies or more from the end of the search; smaller ones always are. If the limit is above the largest tables, as by default with tables of up to 5 or 6 pieces, every position the tables cover is looked up at any depth and this option has no effect |
+| `Syzygy50MoveRule` | true | A win that the fifty-move rule turns into a draw counts as a draw, and so does a loss it saves. Off, they count as a win and a loss |
+| `SyzygyProbeLimit` | 7   | Positions with more pieces are never looked up |
 
 Besides the standard UCI commands the engine understands `d` (show the
 board), `eval` (static evaluation), `bench [depth]` and `perft <depth>`.
@@ -71,19 +76,32 @@ board), `eval` (static evaluation), `bench [depth]` and `perft <depth>`.
 | Search | `src/search.rs` | Iterative deepening, aspiration windows, principal variation search, null move pruning, reverse futility pruning, razoring, late move reductions (for quiet moves and for captures) and late move pruning, futility and history pruning, static exchange pruning, singular extensions, internal iterative reductions, quiescence search. |
 | Move ordering | `src/movepick.rs`, `src/history.rs` | Staged: hash move, winning captures, killers, quiet moves by history, losing captures. History tables: butterfly (kept apart by whether the move's two squares are attacked), pawn structure, capture, continuation, and correction history for the evaluation. |
 | Transposition table | `src/tt.rs` | Lockless, shared between threads, three 10-byte entries per 32-byte bucket. |
-| Evaluation | `src/nnue.rs`, `nets/` | NNUE with incrementally updated accumulators; AVX2 inference, and SSE2 on CPUs without AVX2. |
+| Evaluation | `src/nnue.rs`, `nets/` | NNUE with incrementally updated accumulators and two small layers after them; AVX2 inference, and SSSE3 on CPUs without AVX2. Every build computes the same evaluations. |
 | Threads | `src/search.rs`, `src/uci.rs` | Lazy SMP: every thread searches the same position and shares the transposition table. |
 | Time management | `src/uci.rs`, `src/search.rs` | A move gets a share of the clock plus the coming increments (or an even share of the time to the next control), a smaller one in the first moves of a game and a larger one when the engine thinks on the opponent's time. The search stops early when the best move is settled and takes longer when it keeps changing. |
+| Endgame tablebases | `src/tablebase.rs`, `src/search.rs` | Syzygy tables, read by the `shakmaty-syzygy` crate, used as Stockfish uses them. When the position on the board is in the tables, its moves are ranked by them (by the distance to the next capture or pawn move, which also keeps the fifty-move rule in view) and only the best are searched. Inside the search, positions right after a capture or pawn move are looked up and scored as a win, draw or loss, in a range between the evaluations and the mates. |
 
 ## The network
 
-`nets/gen8.bin`: 768 inputs, mirrored so that the viewer's king is always
-on files a to d, a hidden layer of 768 for each side, and 8 output buckets by
-the number of pieces on the board.
+`nets/gen15k4.bin`: 768 inputs, mirrored so that the viewer's king is always
+on files a to d, with a set of weights for each of four places of that
+king (a1 or b1, c1 or d1, the second rank, further up, each side seen from
+its own end of the board), and a hidden layer of 1024 for each side. Each
+side's hidden values are multiplied in pairs, and the products go through
+two small layers, 16 and 32 wide, to the output. Those last three layers
+are there eight times, one set for each range of the number of pieces on
+the board.
 
-It was trained on 855 million positions from eight rounds of TabX's own
-games, played with a small fixed number of nodes per move, each position
-labelled with the engine's search score and the game's result. The first
+It was trained in two steps. First on 1,327 million positions from ten
+rounds of TabX's own games, played with a small fixed number of nodes per
+move, each position labelled with the engine's search score and the game's
+result; and on 50 million positions one random move off those games, each
+searched once by the engine and labelled with that search's score, at three
+times the weight of a position from a game. Then further, at a lower
+learning rate, on a mixture that ends on the newest games: the 201 million
+positions of a fifteenth round and those of the tenth to the fourteenth
+make seven tenths of it, the earlier rounds and the positions off the games
+the rest, and the latter are now trained on their score alone. The first
 round of games was played with a hand-written evaluation (the PeSTO
 piece-square tables), every later round with the network trained on the
 rounds before it. No other engine's games, evaluations or networks were
@@ -118,6 +136,14 @@ named below are in `tools/`):
    16384 positions, so `superbatches x batches x 16384` divided by the number
    of positions is the number of passes over the data.
 
+   The engine's own network has two more layers and comes from the
+   `layered` binary of that crate (its header says how; `--layout four`
+   gives it the king buckets, and `--load` trains an earlier run further);
+   `scripts/sort_layered.py` then reorders its hidden units, which makes it
+   faster and changes none of its evaluations. `tabx probes` makes the
+   positions one random move off the games, and both trainers mix them into
+   the games' positions while they read (`--mix FILE:TIMES`).
+
 3. Check the result on positions the network has not seen
    (`scripts/valloss.py --mirrored nets/mynet.bin data/heldout.bin`, lower is
    better), then build the engine with it and test it in games:
@@ -127,8 +153,9 @@ named below are in `tools/`):
    ```
 
    `build.rs` compiles in the network named by `TABX_NET` (by default
-   `nets/gen8.bin`), with the hidden layer width and king bucket layout
-   given; if they do not describe the file, the build fails.
+   `nets/gen15k4.bin`), with the hidden layer width and king bucket layout
+   given, and `TABX_NET_LAYERS=16,32` for a network with the two further
+   layers; if they do not describe the file, the build fails.
 
 The engine also has commands to read the Lichess database of position
 evaluations (`tabx import-evals`, `tabx index-evals`, and
@@ -147,6 +174,15 @@ random standard and Chess960 positions), incremental hashing, static exchange
 evaluation, the move picker, the network's incremental updates, the division
 of the clock, thinking on the opponent's time and the value of a draw (the
 last two talk to the built engine the way a GUI does).
+
+The tablebase tests (in `src/tests.rs`, and `tests/syzygy.rs` over UCI)
+check the tables' values of thousands of random positions against the values
+of their moves, that a search keeps the result the tables promise, and how
+the root moves are ranked and the probes in the search scored, with the
+fifty-move count and the game's earlier positions taken into account. They
+need the 3-4-5 piece Syzygy tables in `tools/syzygy/3-4-5`, or in the
+directory that `TABX_SYZYGY` names; without them they pass without checking
+anything, and say so.
 
 A change to the search or evaluation is kept only if it wins a statistical
 self-play test (SPRT). `scripts/sprt.sh` plays two versions until the result
@@ -181,3 +217,12 @@ differently; commit messages quote it (`Bench: N`).
 
 Free software under the GNU General Public License, version 3 or (at your
 option) any later version. The full text is in `LICENSE`.
+
+The tablebases are read by the crates
+[shakmaty-syzygy](https://crates.io/crates/shakmaty-syzygy) and
+[shakmaty](https://crates.io/crates/shakmaty) by Niklas Fiekas, which are
+free software under the same licence (GPL-3.0-or-later). Their other
+dependencies are under the MIT licence or offer it as a choice (one of them
+together with the Unicode licence).
+`THIRD-PARTY-LICENSES.txt`, which comes with every release, has the licence
+notices of all of them (`scripts/third_party_licenses.py` makes it).

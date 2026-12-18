@@ -2,7 +2,9 @@
 //! rating, tested on the real engine over its standard input and output.
 //!
 //! With bare kings every line is a draw, so the score the search reports is
-//! exactly the value it gives a draw.
+//! the value it gives a draw: to the centipawn if the search works in
+//! centipawns, and within one of it if the network's evaluation scale is
+//! another (the search then counts in units of its own, see build.rs).
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -10,6 +12,21 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 const BARE_KINGS: &str = "8/8/8/8/8/8/8/K6k w - - 0 1";
+
+/// Checks the score of a drawn position and the contempt the engine
+/// announced against what is expected, allowing the score a centipawn for
+/// rounding.
+#[track_caller]
+fn assert_draw_value(got: (i32, i32), expected: (i32, i32)) {
+    assert!(
+        (got.0 - expected.0).abs() <= 1 && got.1 == expected.1,
+        "the draw scored {} with a contempt of {} announced, expected {} and {}",
+        got.0,
+        got.1,
+        expected.0,
+        expected.1
+    );
+}
 
 struct Engine {
     child: Child,
@@ -102,34 +119,34 @@ impl Drop for Engine {
 #[test]
 fn a_draw_is_worth_nothing_unless_told_otherwise() {
     let mut engine = Engine::start();
-    assert_eq!(engine.draw_value(&[]), (0, 0));
+    assert_draw_value(engine.draw_value(&[]), (0, 0));
 }
 
 #[test]
 fn contempt_makes_a_draw_a_small_loss_for_the_engine() {
     let mut engine = Engine::start();
-    assert_eq!(engine.draw_value(&["setoption name Contempt value 30"]), (-30, 30));
-    assert_eq!(engine.draw_value(&["setoption name Contempt value -20"]), (20, -20));
-    assert_eq!(engine.draw_value(&["setoption name Contempt value 0"]), (0, 0));
+    assert_draw_value(engine.draw_value(&["setoption name Contempt value 30"]), (-30, 30));
+    assert_draw_value(engine.draw_value(&["setoption name Contempt value -20"]), (20, -20));
+    assert_draw_value(engine.draw_value(&["setoption name Contempt value 0"]), (0, 0));
 }
 
 #[test]
 fn the_opponents_rating_sets_the_contempt() {
     let mut engine = Engine::start();
     // Without its own rating the engine cannot compare.
-    assert_eq!(engine.draw_value(&["setoption name UCI_Opponent value BOT 2600 computer weakling"]), (0, 0));
+    assert_draw_value(engine.draw_value(&["setoption name UCI_Opponent value BOT 2600 computer weakling"]), (0, 0));
     // 200 points ahead: 15 centipawns for every hundred.
-    assert_eq!(engine.draw_value(&["setoption name Own Rating value 2800"]), (-30, 30));
+    assert_draw_value(engine.draw_value(&["setoption name Own Rating value 2800"]), (-30, 30));
     // Far ahead: no more than 40.
-    assert_eq!(engine.draw_value(&["setoption name UCI_Opponent value none 1500 human somebody"]), (-40, 40));
+    assert_draw_value(engine.draw_value(&["setoption name UCI_Opponent value none 1500 human somebody"]), (-40, 40));
     // Behind: a draw is welcome, by 15 at most.
-    assert_eq!(engine.draw_value(&["setoption name UCI_Opponent value GM 3000 computer strong one"]), (15, -15));
-    assert_eq!(engine.draw_value(&["setoption name UCI_Opponent value BOT 2850 computer close"]), (7, -7));
+    assert_draw_value(engine.draw_value(&["setoption name UCI_Opponent value GM 3000 computer strong one"]), (15, -15));
+    assert_draw_value(engine.draw_value(&["setoption name UCI_Opponent value BOT 2850 computer close"]), (7, -7));
     // An opponent without a rating: nothing to go by.
-    assert_eq!(engine.draw_value(&["setoption name UCI_Opponent value none none computer unrated"]), (0, 0));
+    assert_draw_value(engine.draw_value(&["setoption name UCI_Opponent value none none computer unrated"]), (0, 0));
     // A fixed contempt adds to it.
-    assert_eq!(
+    assert_draw_value(
         engine.draw_value(&["setoption name UCI_Opponent value BOT 2700 computer x", "setoption name Contempt value 10"]),
-        (-25, 25)
+        (-25, 25),
     );
 }

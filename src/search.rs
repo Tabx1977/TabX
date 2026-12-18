@@ -3,9 +3,10 @@
 use crate::history::{self, History, NO_CONT};
 use crate::movegen::{MoveList, generate_all};
 use crate::movepick::MovePicker;
-use crate::nnue::{Accumulator, Delta};
+use crate::nnue::{self, Accumulator, Delta, RefreshCache};
 use crate::params;
 use crate::position::{Position, SEE_VALUES};
+use crate::tablebase::{self, RootTablebase, Tablebases};
 use crate::tt::{Bound, NO_EVAL, TranspositionTable};
 use crate::types::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,6 +17,15 @@ pub const MATE: i32 = 32_000;
 pub const INFINITE: i32 = 32_001;
 /// Scores with an absolute value above this are "mate in N plies" scores.
 pub const MATE_BOUND: i32 = MATE - MAX_PLY as i32;
+/// A win by the tablebases, at the position probed; `TB_VALUE - ply` at
+/// `ply` plies from the root. The band down to `TB_WIN_BOUND` lies between
+/// the largest evaluation (and anything the search adds to one) and the
+/// mate scores, as Stockfish's `VALUE_TB` does.
+pub const TB_VALUE: i32 = MATE_BOUND - 1;
+/// Scores with an absolute value at or above this are decisive: a mate, or a
+/// result of the tablebases. The search never makes one out of an
+/// evaluation.
+pub const TB_WIN_BOUND: i32 = TB_VALUE - MAX_PLY as i32;
 
 const SE_MAX_DOUBLE: i32 = 6;
 const TM_MIN_DEPTH: i32 = 6;
@@ -74,6 +84,13 @@ pub struct Shared {
     pub stop_on_ponderhit: AtomicBool,
     pub nodes: AtomicU64,
     pub tt: TranspositionTable,
+    /// Syzygy tables (UCI `SyzygyPath`), `None` if there are none. Bench,
+    /// datagen and the other tools never load any.
+    pub tablebases: Option<Tablebases>,
+    /// The other UCI options for the tablebases.
+    pub tb_settings: tablebase::Settings,
+    /// Positions found in the tablebases, summed over the threads like `nodes`.
+    pub tb_hits: AtomicU64,
 }
 
 impl Shared {
@@ -84,28 +101,49 @@ impl Shared {
             stop_on_ponderhit: AtomicBool::new(false),
             nodes: AtomicU64::new(0),
             tt: TranspositionTable::new(hash_mb),
+            tablebases: None,
+            tb_settings: tablebase::Settings::DEFAULT,
+            tb_hits: AtomicU64::new(0),
         }
     }
 }
 
-/// Mate scores are stored relative to the node they were found in ("mate in
-/// N from here") rather than relative to the root.
+/// Mate and tablebase scores are stored relative to the node they were
+/// found in ("mate in N from here") rather than relative to the root.
 #[inline(always)]
-fn score_to_tt(score: i32, ply: usize) -> i32 {
-    if score >= MATE_BOUND {
+pub(crate) fn score_to_tt(score: i32, ply: usize) -> i32 {
+    if score >= TB_WIN_BOUND {
         score + ply as i32
-    } else if score <= -MATE_BOUND {
+    } else if score <= -TB_WIN_BOUND {
         score - ply as i32
     } else {
         score
     }
 }
 
+/// The inverse of `score_to_tt` for a node `ply` plies from the root whose
+/// fifty-move count is `halfmove`. The entry may come from the same position
+/// with a lower count (the hash does not include it), so a result further
+/// from the node than the count now leaves room for may no longer be
+/// reachable: it becomes the best score short of a decisive one, as in
+/// Stockfish. For tablebase results always. For mates only with
+/// `mates_too`, which the search sets while tables are loaded: there a
+/// stale mate would outrank the real tablebase wins, and lead the search to
+/// a move that draws by the count. Without tables mates stay as they were,
+/// so that a game without them is played as before.
 #[inline(always)]
-fn score_from_tt(score: i32, ply: usize) -> i32 {
-    if score >= MATE_BOUND {
+pub(crate) fn score_from_tt(score: i32, ply: usize, halfmove: u8, mates_too: bool) -> i32 {
+    if score >= TB_WIN_BOUND {
+        let distance = if score >= MATE_BOUND { MATE - score } else { TB_VALUE - score };
+        if (score < MATE_BOUND || mates_too) && distance > 100 - halfmove as i32 {
+            return TB_WIN_BOUND - 1;
+        }
         score - ply as i32
-    } else if score <= -MATE_BOUND {
+    } else if score <= -TB_WIN_BOUND {
+        let distance = if score <= -MATE_BOUND { MATE + score } else { TB_VALUE + score };
+        if (score > -MATE_BOUND || mates_too) && distance > 100 - halfmove as i32 {
+            return -TB_WIN_BOUND + 1;
+        }
         score + ply as i32
     } else {
         score
@@ -128,6 +166,8 @@ pub struct ThreadData {
     /// Position at a ply, kept only when its accumulator needs a rebuild
     /// (a king changed bucket), which cannot be done from the delta alone.
     rebuild_positions: Vec<Position>,
+    /// Makes those rebuilds cheap.
+    refresh_cache: RefreshCache,
 }
 
 impl ThreadData {
@@ -140,6 +180,7 @@ impl ThreadData {
             deltas: vec![Delta::NULL; MAX_PLY + 2],
             computed: vec![false; MAX_PLY + 2],
             rebuild_positions: vec![Position::startpos(); MAX_PLY + 2],
+            refresh_cache: RefreshCache::new(),
         };
         td.build_lmr_table();
         td
@@ -192,6 +233,45 @@ impl StackEntry {
     };
 }
 
+/// A score as the engine reports it, in the centipawns of the trainer (400
+/// per unit of the network's output). The search may work with evaluations
+/// on another scale, which suits its margins better; mate scores are left
+/// as they are.
+pub fn to_centipawns(score: i32) -> i32 {
+    if score.abs() >= MATE_BOUND {
+        return score;
+    }
+    let bound = MATE_BOUND as i64 - 1;
+    rounded_ratio(score as i64 * 400, nnue::SCORE_UNIT as i64).clamp(-bound, bound) as i32
+}
+
+/// The search's own measure of a number of centipawns.
+pub fn from_centipawns(centipawns: i32) -> i32 {
+    rounded_ratio(centipawns as i64 * nnue::SCORE_UNIT as i64, 400) as i32
+}
+
+/// `numerator / denominator` to the nearest whole number, halves away from nothing.
+fn rounded_ratio(numerator: i64, denominator: i64) -> i64 {
+    (2 * numerator.abs() + denominator) / (2 * denominator) * numerator.signum()
+}
+
+/// The score of a position `ply` plies from the root whose tablebase value
+/// is `wdl` (from -2, a loss, to 2, a win, see `Tablebases::probe_wdl`), and
+/// what kind of bound it is. With `rule50` a win or loss that the fifty-move
+/// rule turns into a draw scores as a draw, worth `draw`, nudged by 2 towards
+/// the side that would have won (as in Stockfish).
+pub fn wdl_score(wdl: i32, rule50: bool, ply: usize, draw: i32) -> (i32, Bound) {
+    let draw_wdl = rule50 as i32;
+    let tb_value = TB_VALUE - ply as i32;
+    if wdl < -draw_wdl {
+        (-tb_value, Bound::Upper)
+    } else if wdl > draw_wdl {
+        (tb_value, Bound::Lower)
+    } else {
+        (draw + 2 * wdl * draw_wdl, Bound::Exact)
+    }
+}
+
 pub struct SearchResult {
     pub best_move: Move,
     /// The reply the search expects, `Move::NONE` if it has none.
@@ -236,6 +316,20 @@ struct Search<'a> {
     root_nodes: Box<[[u64; 64]; 64]>,
     /// Root moves already reported as better lines in this iteration (MultiPV).
     root_excluded: Vec<Move>,
+    /// How this search uses the tablebases, and the root moves by their rank.
+    tb: &'a RootTablebase,
+    /// `tb.cardinality`, kept at hand for every node.
+    tb_cardinality: u32,
+    /// Tables are loaded: mates from the transposition table are checked
+    /// against the fifty-move count too (see `score_from_tt`).
+    tb_loaded: bool,
+    /// Positions found in the tablebases by this thread, and how many of them
+    /// were added to `shared.tb_hits` (see `nodes`).
+    tb_hits: u64,
+    flushed_tb_hits: u64,
+    /// Root moves that the tablebases rank below the moves searched for the
+    /// current line, which are left out like `root_excluded`.
+    root_outranked: Vec<Move>,
 }
 
 /// Searches `root` with all threads in `threads` and returns the main thread's result.
@@ -251,7 +345,11 @@ pub fn run(
     // The caller clears `shared.stop` before starting, so that a stop request
     // racing with the start of the search is never lost.
     shared.nodes.store(0, Ordering::Relaxed);
+    shared.tb_hits.store(0, Ordering::Relaxed);
     shared.tt.new_search();
+    // Once for all threads: rank the root moves if the root is in the tablebases.
+    let tb = tablebase::rank_root_moves(shared.tablebases.as_ref(), shared.tb_settings, root, game_keys);
+    let tb = &tb;
     // In tuning builds the reduction table depends on adjustable parameters.
     #[cfg(feature = "tune")]
     for td in threads.iter_mut() {
@@ -264,11 +362,11 @@ pub fn run(
             std::thread::Builder::new()
                 .stack_size(crate::uci::SEARCH_STACK_SIZE)
                 .spawn_scoped(scope, move || {
-                    Search::new(shared, limits, td, game_keys, report, false).iterate(root);
+                    Search::new(shared, limits, td, game_keys, report, tb, false).iterate(root);
                 })
                 .expect("failed to spawn search thread");
         }
-        let result = Search::new(shared, limits, main, game_keys, report, true).iterate(root);
+        let result = Search::new(shared, limits, main, game_keys, report, tb, true).iterate(root);
         // "go infinite" must not report before the GUI says stop, and a
         // search on the opponent's time not before the opponent has moved.
         while (limits.infinite || shared.pondering.load(Ordering::SeqCst)) && !shared.stop.load(Ordering::Relaxed) {
@@ -299,6 +397,7 @@ impl<'a> Search<'a> {
         td: &'a mut ThreadData,
         game_keys: &[u64],
         report: Report,
+        tb: &'a RootTablebase,
         is_main: bool,
     ) -> Search<'a> {
         let mut keys = Vec::with_capacity(game_keys.len() + MAX_PLY + 8);
@@ -323,6 +422,12 @@ impl<'a> Search<'a> {
             root_pv: Vec::new(),
             root_nodes: Box::new([[0; 64]; 64]),
             root_excluded: Vec::new(),
+            tb,
+            tb_cardinality: tb.cardinality,
+            tb_loaded: shared.tablebases.is_some(),
+            tb_hits: 0,
+            flushed_tb_hits: 0,
+            root_outranked: Vec::new(),
         }
     }
 
@@ -334,8 +439,9 @@ impl<'a> Search<'a> {
         if legal.is_empty() {
             return result;
         }
-        result.best_move = legal[0];
-        self.td.accumulators[0].refresh(root);
+        // Until the search has a move, play the first, or the best by the tablebases.
+        result.best_move = self.tb.moves.first().map_or(legal[0], |m| m.mv);
+        self.td.accumulators[0].refresh_cached(root, &mut self.td.refresh_cache);
         self.td.computed[0] = true;
 
         // With MultiPV the root is searched once per requested line, each
@@ -354,6 +460,9 @@ impl<'a> Search<'a> {
             #[allow(clippy::needless_range_loop)]
             for index in 0..multipv {
                 self.root_best = lines[index].0;
+                if self.tb.root_in_tb {
+                    self.outrank_root_moves();
+                }
                 let score = self.aspiration_search(root, depth, lines[index].1);
                 if self.stopped {
                     // An interrupted iteration may still have found a move that
@@ -472,25 +581,60 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// With the root in the tablebases, a line searches only the moves of the
+    /// best rank among those that no earlier line has taken, like Stockfish's
+    /// groups of equal `tbRank`: the moves that keep the best result, and of
+    /// those the ones closest to a capture or pawn move where that matters.
+    fn outrank_root_moves(&mut self) {
+        let mut remaining = self.tb.moves.iter().filter(|m| !self.root_excluded.contains(&m.mv));
+        let best = remaining.next().map_or(0, |m| m.rank);
+        let outranked: Vec<Move> = remaining.filter(|m| m.rank != best).map(|m| m.mv).collect();
+        self.root_outranked = outranked;
+    }
+
     fn flush_nodes(&mut self) {
         self.shared.nodes.fetch_add(self.nodes - self.flushed_nodes, Ordering::Relaxed);
         self.flushed_nodes = self.nodes;
+        if self.tb_hits != self.flushed_tb_hits {
+            self.shared.tb_hits.fetch_add(self.tb_hits - self.flushed_tb_hits, Ordering::Relaxed);
+            self.flushed_tb_hits = self.tb_hits;
+        }
     }
 
     fn print_info(&self, depth: i32, score: i32, multipv: usize) {
         let elapsed = self.limits.start.elapsed();
         let nodes = self.shared.nodes.load(Ordering::Relaxed);
         let nps = (nodes as f64 / elapsed.as_secs_f64().max(1e-6)) as u64;
+        // At a root in the tablebases the line's move is reported with the
+        // tables' verdict, unless the search found a mate (as Stockfish).
+        let score = match self.root_pv.first().and_then(|&mv| self.tb.score_of(mv)) {
+            Some(tb_score) if score.abs() < MATE_BOUND => tb_score,
+            _ => score,
+        };
         let score_text = if score.abs() >= MATE_BOUND {
             let plies = MATE - score.abs();
             let moves = (plies + 1) / 2;
             format!("mate {}", if score > 0 { moves } else { -moves })
+        } else if score.abs() >= TB_WIN_BOUND {
+            // A tablebase win or loss, `plies` from the root: Stockfish's
+            // "cp 20000" less the distance.
+            let plies = TB_VALUE - score.abs();
+            format!("cp {}", if score > 0 { 20_000 - plies } else { plies - 20_000 })
         } else {
-            format!("cp {score}")
+            format!("cp {}", to_centipawns(score))
+        };
+        // Like Stockfish, the root moves ranked count as tablebase hits. Not
+        // reported without tables, whose output stays as it was.
+        let tb_hits = if self.shared.tablebases.is_some() {
+            let hits = self.shared.tb_hits.load(Ordering::Relaxed)
+                + if self.tb.root_in_tb { self.tb.moves.len() as u64 } else { 0 };
+            format!(" tbhits {hits}")
+        } else {
+            String::new()
         };
         let pv: Vec<String> = self.root_pv.iter().map(|m| m.to_uci(self.report.chess960)).collect();
         println!(
-            "info depth {depth} seldepth {} multipv {multipv} score {score_text} nodes {nodes} nps {nps} hashfull {} time {} pv {}",
+            "info depth {depth} seldepth {} multipv {multipv} score {score_text} nodes {nodes} nps {nps} hashfull {}{tb_hits} time {} pv {}",
             self.seldepth,
             self.shared.tt.hashfull(),
             elapsed.as_millis(),
@@ -516,7 +660,12 @@ impl<'a> Search<'a> {
         }
         for p in first..=ply {
             let (parents, children) = self.td.accumulators.split_at_mut(p);
-            children[0].apply(&parents[p - 1], &self.td.deltas[p], &self.td.rebuild_positions[p]);
+            children[0].apply(
+                &parents[p - 1],
+                &self.td.deltas[p],
+                &self.td.rebuild_positions[p],
+                &mut self.td.refresh_cache,
+            );
             self.td.computed[p] = true;
         }
     }
@@ -607,6 +756,29 @@ impl<'a> Search<'a> {
             }
         }
         pos.is_insufficient_material() || self.is_repetition(pos, ply)
+    }
+
+    /// Looks `pos` up in the tablebases if it has few enough pieces and no
+    /// castling rights (the caller checks the rest): its score for the side
+    /// to move `ply` plies from the root, and whether that is exact or a
+    /// lower or upper bound.
+    #[inline(never)]
+    fn probe_tablebase(&mut self, pos: &Position, depth: i32, ply: usize) -> Option<(i32, Bound)> {
+        let pieces = pos.occupied().count();
+        if pieces > self.tb_cardinality
+            || (pieces == self.tb_cardinality && depth < self.tb.probe_depth)
+            || pos.castling() != 0
+        {
+            return None;
+        }
+        let wdl = self.shared.tablebases.as_ref()?.probe_wdl(pos);
+        // A probe may wait for the disk: look at the clock now rather than later.
+        if self.is_main {
+            self.poll();
+        }
+        let wdl = wdl?;
+        self.tb_hits += 1;
+        Some(wdl_score(wdl, self.tb.rule50, ply, self.draw_score(ply)))
     }
 
     fn update_pv(&mut self, ply: usize, mv: Move) {
@@ -709,9 +881,10 @@ impl<'a> Search<'a> {
         // `eval` is the best available estimate of the position's value: the
         // static evaluation, or a search score from the table if that is more informative.
         let mut eval = NO_EVAL;
-        if let Some(entry) = self.shared.tt.probe(pos.hash()) {
+        let tt_entry = self.shared.tt.probe(pos.hash());
+        if let Some(entry) = tt_entry {
             tt_move = entry.mv;
-            tt_score = score_from_tt(entry.score, ply);
+            tt_score = score_from_tt(entry.score, ply, pos.halfmove(), self.tb_loaded);
             tt_depth = entry.depth;
             tt_bound = entry.bound;
             let usable = match entry.bound {
@@ -723,7 +896,43 @@ impl<'a> Search<'a> {
             if !pv_node && excluded.is_none() && entry.depth >= depth && usable {
                 return tt_score;
             }
-            if !in_check {
+        }
+
+        // Tablebases: right after a capture or pawn move, a position with few
+        // enough pieces has its value in the tables (Stockfish's step 7). A
+        // win or loss is a bound, since a mate may be nearer than the table
+        // says; a draw is exact. In a principal variation node a bound that
+        // does not decide the node still narrows what the moves can score:
+        // `tb_best` raises the floor, `tb_max` caps the result.
+        let mut tb_best = -INFINITE;
+        let mut tb_max = INFINITE;
+        if self.tb_cardinality > 0
+            && !root
+            && excluded.is_none()
+            && pos.halfmove() == 0
+            && let Some((score, bound)) = self.probe_tablebase(pos, depth, ply)
+        {
+            if bound == Bound::Exact
+                || (bound == Bound::Lower && score >= beta)
+                || (bound == Bound::Upper && score <= alpha)
+            {
+                let entry_eval = tt_entry.map_or(NO_EVAL, |entry| entry.eval);
+                let tb_depth = (depth + 6).min(MAX_PLY as i32 - 1);
+                self.shared.tt.store(pos.hash(), Move::NONE, score_to_tt(score, ply), entry_eval, tb_depth, bound, pv_node);
+                return score;
+            }
+            if pv_node {
+                if bound == Bound::Lower {
+                    tb_best = score;
+                    alpha = alpha.max(score);
+                } else {
+                    tb_max = score;
+                }
+            }
+        }
+
+        if !in_check {
+            if let Some(entry) = tt_entry {
                 raw_eval = if entry.eval != NO_EVAL { entry.eval } else { self.evaluate(pos, ply) };
                 static_eval = self.td.history.correct_eval(pos, raw_eval);
                 eval = match entry.bound {
@@ -732,11 +941,11 @@ impl<'a> Search<'a> {
                     Bound::Upper if tt_score < static_eval => tt_score,
                     _ => static_eval,
                 };
+            } else {
+                raw_eval = self.evaluate(pos, ply);
+                static_eval = self.td.history.correct_eval(pos, raw_eval);
+                eval = static_eval;
             }
-        } else if !in_check {
-            raw_eval = self.evaluate(pos, ply);
-            static_eval = self.td.history.correct_eval(pos, raw_eval);
-            eval = static_eval;
         }
         self.stack[ply].static_eval = static_eval;
         // Is our position getting better compared to our previous turn?
@@ -759,7 +968,7 @@ impl<'a> Search<'a> {
             // a shallow search is very unlikely to bring it back below.
             if depth <= params::rfp_max_depth()
                 && eval - params::rfp_margin() * (depth - improving as i32) >= beta
-                && eval < MATE_BOUND
+                && eval < TB_WIN_BOUND
             {
                 return eval;
             }
@@ -788,8 +997,8 @@ impl<'a> Search<'a> {
                     return 0;
                 }
                 if score >= beta {
-                    // Do not return unproven mate scores from a null search.
-                    return if score >= MATE_BOUND { beta } else { score };
+                    // Do not return unproven mate or tablebase scores from a null search.
+                    return if score >= TB_WIN_BOUND { beta } else { score };
                 }
             }
         }
@@ -809,20 +1018,22 @@ impl<'a> Search<'a> {
 
         let original_alpha = alpha;
         let mut best_move = Move::NONE;
-        let mut best_score = -INFINITE;
+        let mut best_score = tb_best;
         let mut quiets_tried = [Move::NONE; 64];
         let mut noisy_tried = [Move::NONE; 32];
         let (mut quiet_count, mut noisy_count) = (0, 0);
         let mut moves_seen = 0;
         let mut moves_played = 0;
         while let Some(mv) = picker.next(pos, &self.td.history, conts) {
-            if mv == excluded || (root && self.root_excluded.contains(&mv)) {
+            if mv == excluded
+                || (root && (self.root_excluded.contains(&mv) || self.root_outranked.contains(&mv)))
+            {
                 continue;
             }
             moves_seen += 1;
             let is_quiet = mv.is_quiet();
             // Moves are only pruned once some move is known not to lose.
-            let can_prune = !root && best_score > -MATE_BOUND;
+            let can_prune = !root && best_score > -TB_WIN_BOUND;
 
             let gives_check = pos.gives_check(mv);
 
@@ -874,7 +1085,7 @@ impl<'a> Search<'a> {
                 && excluded.is_none()
                 && tt_depth >= depth - 3
                 && tt_bound != Bound::Upper
-                && tt_score.abs() < MATE_BOUND
+                && tt_score.abs() < TB_WIN_BOUND
                 && ply < 2 * self.root_depth as usize
             {
                 let singular_beta = tt_score - depth * params::se_beta_mult() / 16;
@@ -1004,9 +1215,14 @@ impl<'a> Search<'a> {
                 self.draw_score(ply)
             };
         }
+        if pv_node {
+            best_score = best_score.min(tb_max);
+        }
 
         // A search with a move left out says nothing about the position as a whole.
-        if excluded.is_none() && !(root && !self.root_excluded.is_empty()) {
+        let moves_left_out =
+            !excluded.is_none() || (root && !(self.root_excluded.is_empty() && self.root_outranked.is_empty()));
+        if !moves_left_out {
             let bound = if best_score >= beta {
                 Bound::Lower
             } else if best_score > original_alpha {
@@ -1049,7 +1265,7 @@ impl<'a> Search<'a> {
         let mut raw_eval = NO_EVAL;
         if let Some(entry) = self.shared.tt.probe(pos.hash()) {
             tt_move = entry.mv;
-            let tt_score = score_from_tt(entry.score, ply);
+            let tt_score = score_from_tt(entry.score, ply, pos.halfmove(), self.tb_loaded);
             let usable = match entry.bound {
                 Bound::Exact => true,
                 Bound::Lower => tt_score >= beta,

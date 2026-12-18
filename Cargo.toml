@@ -1,13 +1,16 @@
 [package]
 name = "tabx"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
 [dependencies]
-
-[dev-dependencies]
+# Syzygy endgame tablebases: shakmaty-syzygy probes the tables, and its
+# position type comes from shakmaty (which the tests also use as an
+# independent move generator). Both are GPL-3.0-or-later, as TabX is.
+# "mmap" reads the tables through memory maps, see src/tablebase.rs.
 shakmaty = "0.30.3"
+shakmaty-syzygy = { version = "0.28.1", features = ["mmap"] }
 
 [profile.release]
 opt-level = 3

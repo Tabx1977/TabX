@@ -29,6 +29,9 @@
 # Environment overrides (defaults in brackets):
 #   GAMES [1000] per engine   NODES [50000]   SF_NODES [3000]
 #   TC, SF_TC [unset]         CONC [12]       HASH [16]
+#   SRAND [20261124]  the seed that draws the openings. Runs with one seed
+#   play the same openings, which is what makes two engines comparable; a
+#   second seed gives a second sample (2,000 games scatter by two points).
 #   BOOK [tools/books/UHO_Lichess_4852_v1.epd]
 #   STOCKFISH [tools/stockfish/stockfish/stockfish-linux-x86-64-universal]
 #   FASTCHESS [tools/fastchess/fastchess]
@@ -139,11 +142,13 @@ for index in "${!BINARIES[@]}"; do
     binary="${BINARIES[$index]}"
     label="${LABELS[$index]}"
     # The same seed for every engine: the same openings in the same order.
+    # (SRAND is read here and not into a variable at the top: a default
+    # there would be one more line that every run depends on.)
     "$FASTCHESS" \
         -engine cmd="$binary" name="$label" "${OURS[@]}" \
         -engine cmd="$STOCKFISH" name=stockfish "${THEIRS[@]}" \
         -each option.Hash="$HASH" option.Threads=1 \
-        -openings file="$BOOK" format="$FORMAT" order=random -srand 20261124 \
+        -openings file="$BOOK" format="$FORMAT" order=random -srand "${SRAND:-20261124}" \
         -rounds $((GAMES / 2)) -repeat -concurrency "$CONC" \
         -resign movecount=3 score=600 twosided=true \
         -recover -ratinginterval 0 -autosaveinterval 0 \

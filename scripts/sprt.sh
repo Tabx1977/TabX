@@ -15,6 +15,11 @@
 # Environment overrides (defaults in brackets):
 #   TC [8+0.08]  CONC [16]  ELO0 [0]  ELO1 [5]  HASH [16]  THREADS [1]
 #   ROUNDS [40000]  BOOK [tools/books/UHO_Lichess_4852_v1.epd]  FASTCHESS
+#   MODEL [normalized]  how ELO0 and ELO1 are counted: in normalised Elo, or
+#   with MODEL=logistic in ordinary Elo. A normalised Elo is less than an
+#   ordinary one, by more the more games are drawn: at 8+0.08 five of them
+#   are about three Elo, at a minute a game about two and a half. The test
+#   then asks for less of a gain and takes longer to say so.
 #   NODES [unset]  play with a fixed node budget per move instead of a clock.
 #
 # NODES=50000 is a quick screen for changes to search logic or evaluation: a
@@ -33,6 +38,7 @@ ELO1="${ELO1:-5}"
 HASH="${HASH:-16}"
 THREADS="${THREADS:-1}"
 ROUNDS="${ROUNDS:-40000}"
+MODEL="${MODEL:-normalized}"
 WORK="$ROOT/target/sprt"
 mkdir -p "$WORK"
 for file in "$FASTCHESS" "$BOOK"; do
@@ -114,7 +120,7 @@ RUN_DIR="$(mktemp -d "$WORK/run-XXXXXX")"
 cd "$RUN_DIR"
 echo "new: $NEW"
 echo "old: $OLD"
-echo "$LIMIT_TEXT, $CONC games at once, SPRT [$ELO0, $ELO1], games saved in $RUN_DIR/games.pgn"
+echo "$LIMIT_TEXT, $CONC games at once, SPRT [$ELO0, $ELO1] ($MODEL), games saved in $RUN_DIR/games.pgn"
 
 exec "$FASTCHESS" \
     -engine cmd="$NEW" name=new \
@@ -122,7 +128,7 @@ exec "$FASTCHESS" \
     -each "${LIMIT[@]}" option.Hash="$HASH" option.Threads="$THREADS" \
     -openings file="$BOOK" format=epd order=random \
     -rounds "$ROUNDS" -repeat -concurrency "$CONC" \
-    -sprt elo0="$ELO0" elo1="$ELO1" alpha=0.05 beta=0.1 \
+    -sprt elo0="$ELO0" elo1="$ELO1" alpha=0.05 beta=0.1 model="$MODEL" \
     -draw movenumber=40 movecount=8 score=10 \
     -resign movecount=3 score=600 twosided=true \
     -recover -ratinginterval 100 -autosaveinterval 0 \

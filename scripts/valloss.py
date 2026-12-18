@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Held-out loss of a trained network on datagen records.
 
-usage: scripts/valloss.py [--mirrored | --four] <net.bin> <heldout.bin> [max_positions]
+usage: scripts/valloss.py [--mirrored | --four | --eight | --sixteen] <net.bin> <heldout.bin> [max_positions]
 
 Without options the network is the plain (768 -> H)x2 -> 1 layout. With
 --mirrored it is the mirrored layout with one set of input weights and 8
-output buckets; with --four the mirrored layout with four king buckets.
+output buckets; with --four, --eight or --sixteen the mirrored layout with
+four, eight or sixteen king buckets.
 
 Prints the mean squared error of the network's win-probability prediction
 against (a) the game result, (b) the search score, and (c) their 50/50 blend.
@@ -20,10 +21,28 @@ REC = np.dtype([("occ", "u1", 8), ("pcs", "u1", 16), ("score", "<i2"), ("result"
 
 
 OUT_BUCKETS = 8
-# King bucket per king square (files a-d, rank 1 first) for the "four" layout,
-# expanded to all 64 squares with files e-h mirrored. Must match the trainer.
-LAYOUT_FOUR = [0, 0, 1, 1, 2, 2, 2, 2] + [3] * 24
-KING_BUCKET_FOUR = np.array([LAYOUT_FOUR[(sq // 8) * 4 + min(sq % 8, 7 - sq % 8)] for sq in range(64)])
+# King bucket per king square (files a-d, rank 1 first) for the "four",
+# "eight" and "sixteen" layouts, expanded to all 64 squares with files e-h
+# mirrored. Must match the trainer (trainer/src/layouts.rs) and build.rs.
+LAYOUTS = {
+    4: [0, 0, 1, 1, 2, 2, 2, 2] + [3] * 24,
+    8: [0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6] + [7] * 20,
+    16: [0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 9, 9, 10, 10, 11, 11]
+        + [12, 12, 13, 13] * 2 + [14, 14, 15, 15] * 2,
+}
+KING_BUCKET = {n: np.array([layout[(sq // 8) * 4 + min(sq % 8, 7 - sq % 8)] for sq in range(64)])
+               for n, layout in LAYOUTS.items()}
+# The options that name a layout, and its number of king buckets.
+LAYOUT_OPTIONS = {"--four": 4, "--eight": 8, "--sixteen": 16}
+
+
+def take_layout(args):
+    """Removes the layout options from the list `args` and returns the number of
+    king buckets they name: 1 (mirroring only) if there is none."""
+    named = [LAYOUT_OPTIONS[a] for a in args if a in LAYOUT_OPTIONS]
+    assert len(set(named)) <= 1, "more than one layout given"
+    args[:] = [a for a in args if a not in LAYOUT_OPTIONS]
+    return named[0] if named else 1
 
 
 def load_net(path, mirrored, in_buckets):
@@ -64,8 +83,8 @@ def features(records, mirrored, in_buckets):
         stm_index ^= np.where(records["ksq"] % 8 > 3, 7, 0)[rows]
         ntm_index ^= np.where(records["opp_ksq"] % 8 > 3, 7, 0)[rows]
     if in_buckets > 1:
-        stm_index += 768 * KING_BUCKET_FOUR[records["ksq"]][rows]
-        ntm_index += 768 * KING_BUCKET_FOUR[records["opp_ksq"]][rows]
+        stm_index += 768 * KING_BUCKET[in_buckets][records["ksq"]][rows]
+        ntm_index += 768 * KING_BUCKET[in_buckets][records["opp_ksq"]][rows]
     stm[rows, stm_index] = 1
     ntm[rows, ntm_index] = 1
     return stm, ntm
@@ -73,7 +92,7 @@ def features(records, mirrored, in_buckets):
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    in_buckets = 4 if "--four" in sys.argv else 1
+    in_buckets = take_layout(sys.argv[1:])
     mirrored = "--mirrored" in sys.argv or in_buckets > 1
     net_path, data_path = args[0], args[1]
     limit = int(args[2]) if len(args) > 2 else 400_000

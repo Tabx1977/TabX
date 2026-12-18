@@ -288,7 +288,7 @@ impl Position {
     }
 
     /// All pieces of one type, both colours.
-    #[cfg(test)]
+    #[inline(always)]
     pub fn by_type(&self, pt: PieceType) -> Bitboard {
         self.pieces[pt.idx()]
     }
@@ -370,7 +370,8 @@ impl Position {
         (self.halfmove as usize).min(self.plies_from_null as usize)
     }
 
-    #[cfg(test)]
+    /// The castling rights, see `castle_right`: 0 when neither side can castle.
+    #[inline(always)]
     pub fn castling(&self) -> u8 {
         self.castling
     }

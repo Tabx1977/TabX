@@ -8,6 +8,7 @@ use crate::nnue;
 use crate::movegen::{self, parse_uci_move};
 use crate::position::Position;
 use crate::search::{self, Limits, Report, Shared, ThreadData};
+use crate::tablebase::{self, Tablebases};
 use crate::types::*;
 use std::io::BufRead;
 use std::sync::Arc;
@@ -75,10 +76,20 @@ pub struct Engine {
 /// Runs the UCI loop until `quit` or end of input.
 pub fn run() {
     let mut engine = Engine::new();
-    let stdin = std::io::stdin();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        if !engine.handle(&line) {
+    let mut stdin = std::io::stdin().lock();
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        match stdin.read_until(b'\n', &mut bytes) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        // A line that is not UTF-8, such as a path a GUI sends in a Windows
+        // code page, must not end the engine: the bytes that are not become
+        // replacement characters, and a path with them is then reported as
+        // one that cannot be read.
+        let line = String::from_utf8_lossy(&bytes);
+        if !engine.handle(line.trim_end_matches(['\n', '\r'])) {
             break;
         }
     }
@@ -157,6 +168,13 @@ impl Engine {
                 println!("option name Contempt type spin default 0 min -100 max 100");
                 println!("option name Own Rating type spin default 0 min 0 max 4000");
                 println!("option name UCI_Opponent type string default <empty>");
+                println!("option name SyzygyPath type string default <empty>");
+                println!("option name SyzygyProbeDepth type spin default 1 min 1 max 100");
+                println!("option name Syzygy50MoveRule type check default true");
+                println!(
+                    "option name SyzygyProbeLimit type spin default {0} min 0 max {0}",
+                    tablebase::MAX_CARDINALITY
+                );
                 #[cfg(feature = "tune")]
                 for (name, default, min, max, _) in crate::params::LIST {
                     println!("option name {name} type spin default {default} min {min} max {max}");
@@ -206,7 +224,7 @@ impl Engine {
             }
             "eval" => {
                 self.wait();
-                println!("eval: {} cp (side to move)", nnue::evaluate(&self.pos));
+                println!("eval: {} cp (side to move)", search::to_centipawns(nnue::evaluate(&self.pos)));
             }
             "bench" => {
                 self.wait();
@@ -277,6 +295,28 @@ impl Engine {
             // "<title> <rating> <computer|human> <name>", any of the first two "none".
             "uci_opponent" => {
                 self.options.opponent_rating = value.split_whitespace().nth(1).and_then(|text| text.parse().ok());
+            }
+            // Directories with Syzygy tables, separated by ':' (';' on
+            // Windows). Nothing, or "<empty>" as some GUIs send, unloads them.
+            // Runs of spaces in a path arrive as one, as every value does.
+            "syzygypath" => {
+                let tables = if value.is_empty() || value == "<empty>" {
+                    None
+                } else {
+                    Tablebases::load(&value, &mut |message| println!("info string {message}"))
+                };
+                self.shared_mut().tablebases = tables;
+            }
+            "syzygyprobedepth" => {
+                if let Ok(depth) = value.parse::<i32>() {
+                    self.shared_mut().tb_settings.probe_depth = depth.clamp(1, 100);
+                }
+            }
+            "syzygy50moverule" => self.shared_mut().tb_settings.rule50 = value.eq_ignore_ascii_case("true"),
+            "syzygyprobelimit" => {
+                if let Ok(limit) = value.parse::<u32>() {
+                    self.shared_mut().tb_settings.probe_limit = limit.min(tablebase::MAX_CARDINALITY);
+                }
             }
             #[cfg(feature = "tune")]
             other => {
@@ -356,9 +396,10 @@ impl Engine {
             limits.hard_time = Some(hard);
         }
 
-        limits.contempt = contempt_for(&self.options);
-        if limits.contempt != 0 {
-            println!("info string contempt {} centipawns", limits.contempt);
+        let contempt = contempt_for(&self.options);
+        limits.contempt = search::from_centipawns(contempt);
+        if contempt != 0 {
+            println!("info string contempt {contempt} centipawns");
         }
 
         let mut threads = self.threads.take().expect("search state is available");
@@ -401,10 +442,23 @@ fn allocate_time(
 ) -> (Duration, Duration) {
     let available = time_left.saturating_sub(overhead).max(1);
     let (soft, hard) = match movestogo {
-        // A fixed number of moves to the next time control: equal shares.
+        // A fixed number of moves to the next time control, when more time
+        // comes. The clock and the increments until then are divided by the
+        // moves to go and a few more, and a move gets more than one such
+        // part: with 40 moves to go about a thirtieth of the clock, where an
+        // equal share would be a fortieth, and less and less of what is
+        // left after that. So most of the time goes into the first half of
+        // the moves, as it does on a clock with an increment, and little is
+        // carried to the control. Every move still to come keeps its
+        // overhead; the last one before the control has the clock to itself.
         Some(moves) => {
-            let base = available / moves.clamp(1, 50) + inc * 3 / 4;
-            (base * 6 / 10, base * 3)
+            let moves = moves.clamp(1, 50);
+            let later = moves - 1;
+            let total = available.saturating_sub(overhead * later) + inc * later;
+            let share = crate::params::tm_mtg_share().max(0) as u64;
+            let offset = crate::params::tm_mtg_offset().max(0) as u64;
+            let soft = if later == 0 { available } else { total * share / (100 * (moves + offset)) };
+            (soft, soft * crate::params::tm_hard_mult() as u64 / 100)
         }
         // The whole game on one clock. The budget is the clock plus the
         // increments of the next moves, and a move gets a fixed share of it,
@@ -469,6 +523,53 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Forty moves in a quarter of an hour, every move taking its soft
+    /// limit: the moves get less and less time, the clock lasts, and not
+    /// much of it is left at the control.
+    #[test]
+    fn a_number_of_moves_is_played_out_of_the_early_ones() {
+        let session = 900_000u64;
+        let mut clock = session;
+        let mut last = u64::MAX;
+        for togo in (1..=40u64).rev() {
+            let (soft, hard) = ms(clock, 0, Some(togo), 80 - 2 * togo);
+            assert!(soft <= hard && hard <= clock * 6 / 10, "{togo}: {soft} {hard} of {clock}");
+            if togo == 40 {
+                // A thirtieth of the clock, less the overhead of the moves
+                // to come, where an equal share is a fortieth.
+                assert_eq!(soft, (session - 10 - 39 * 10) * 150 / (100 * 45));
+            }
+            // Until the last move, which has what is left to itself.
+            if togo > 1 {
+                assert!(soft < last, "{togo}: {soft} after {last}");
+            }
+            last = soft;
+            clock -= soft;
+        }
+        assert!(clock < session / 10, "{clock} left of {session}");
+        // Half of the time is gone after about a third of the moves.
+        let mut clock = session;
+        for togo in (28..=40u64).rev() {
+            clock -= ms(clock, 0, Some(togo), 0).0;
+        }
+        assert!(clock < session * 6 / 10 && clock > session * 4 / 10, "{clock}");
+        // One move to go: as much of the clock as the hard limit allows.
+        let (soft, hard) = ms(10_000, 0, Some(1), 78);
+        assert_eq!((soft, hard), (9_990 * 6 / 10, 9_990 * 6 / 10));
+        // An increment counts for the moves that are still to come.
+        let (with, _) = ms(60_000, 1_000, Some(20), 40);
+        let (without, _) = ms(60_000, 0, Some(20), 40);
+        assert_eq!(with, (59_990 - 19 * 10 + 19 * 1_000) * 150 / (100 * 25));
+        assert_eq!(without, (59_990 - 19 * 10) * 150 / (100 * 25));
+        // Hardly any clock for the moves to go: every one can still be made.
+        let mut clock = 300u64;
+        for togo in (1..=30u64).rev() {
+            let (soft, hard) = ms(clock, 0, Some(togo), 0);
+            assert!(soft >= 1 && hard <= (clock * 6 / 10).max(1), "{togo}: {soft} {hard} of {clock}");
+            clock -= hard.min(clock - 1);
         }
     }
 

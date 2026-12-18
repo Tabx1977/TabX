@@ -50,65 +50,65 @@ macro_rules! params {
 
 params! {
     /// Aspiration window half-width at the start of each iteration.
-    aspiration_delta = 16, 5, 60, 3;
+    aspiration_delta = 11, 5, 60, 3;
 
     /// Reverse futility pruning: margin per ply of depth.
-    rfp_margin = 67, 30, 160, 8;
+    rfp_margin = 60, 30, 160, 8;
     rfp_max_depth = 7, 4, 14, 1;
 
     /// Razoring: margin per ply of depth.
-    razor_margin = 256, 100, 500, 25;
+    razor_margin = 260, 100, 500, 25;
     razor_max_depth = 1, 1, 6, 1;
 
     /// Null move pruning: reduction = base + depth / depth_div + min((eval - beta) / eval_div, 3).
     nmp_base = 4, 1, 6, 1;
     nmp_depth_div = 3, 2, 8, 1;
-    nmp_eval_div = 208, 80, 400, 20;
+    nmp_eval_div = 205, 80, 400, 20;
 
     /// Late move reductions: reduction = base/100 + ln(depth) * ln(moves) / (divisor/100).
-    lmr_base = 84, 0, 200, 10;
-    lmr_divisor = 198, 120, 400, 15;
+    lmr_base = 87, 0, 200, 10;
+    lmr_divisor = 182, 120, 400, 15;
     /// History score that changes the reduction by one ply.
-    lmr_history_div = 7483, 2000, 20000, 800;
+    lmr_history_div = 7291, 2000, 20000, 800;
     /// The same formula for captures and promotions, which are reduced less,
     /// and the capture history score that changes their reduction by one ply.
-    lmr_noisy_base = -13, -100, 100, 10;
-    lmr_noisy_divisor = 259, 150, 500, 15;
-    lmr_noisy_history_div = 6034, 2000, 20000, 800;
+    lmr_noisy_base = -8, -100, 100, 10;
+    lmr_noisy_divisor = 267, 150, 500, 15;
+    lmr_noisy_history_div = 6513, 2000, 20000, 800;
 
     /// Late move pruning: quiet moves allowed = (base + depth^2) / (2 - improving).
-    lmp_base = 4, 1, 10, 1;
+    lmp_base = 5, 1, 10, 1;
     lmp_max_depth = 8, 4, 14, 1;
 
     /// Futility pruning: static eval + base + margin * depth <= alpha.
-    fp_base = 85, 0, 300, 20;
-    fp_margin = 64, 30, 200, 10;
+    fp_base = 37, 0, 300, 20;
+    fp_margin = 44, 30, 200, 10;
     fp_max_depth = 9, 4, 14, 1;
 
     /// History pruning: skip quiets scoring below margin * depth.
-    hp_margin = -2979, -8000, -500, 300;
+    hp_margin = -3086, -8000, -500, 300;
     hp_max_depth = 4, 1, 8, 1;
 
     /// Static exchange pruning margins per ply of depth.
-    see_quiet_margin = -58, -150, -10, 8;
-    see_noisy_margin = -85, -250, -20, 12;
+    see_quiet_margin = -62, -150, -10, 8;
+    see_noisy_margin = -86, -250, -20, 12;
     see_max_depth = 8, 4, 14, 1;
 
     /// Singular extensions: singular beta = hash score - depth * beta_mult / 16.
-    se_min_depth = 6, 5, 12, 1;
+    se_min_depth = 5, 5, 12, 1;
     se_beta_mult = 17, 6, 40, 2;
-    se_double_margin = 24, 0, 60, 4;
+    se_double_margin = 27, 0, 60, 4;
 
     /// Internal iterative reductions.
     iir_min_depth = 6, 2, 8, 1;
 
     /// Quiescence futility margin on top of the captured piece's value.
-    qs_futility_margin = 188, 50, 350, 15;
+    qs_futility_margin = 191, 50, 350, 15;
 
     /// History bonus = clamp(mult * depth - offset, 0, max).
-    hist_bonus_mult = 177, 50, 400, 15;
-    hist_bonus_offset = 46, -100, 300, 20;
-    hist_bonus_max = 1431, 500, 4000, 150;
+    hist_bonus_mult = 199, 50, 400, 15;
+    hist_bonus_offset = 45, -100, 300, 20;
+    hist_bonus_max = 1489, 500, 4000, 150;
 
     /// Time management (all in hundredths): soft limit is scaled by
     /// (node_base - node_slope * best move's node share) *
@@ -125,7 +125,9 @@ params! {
     /// that, rising to all of it after `ramp_plies` plies. The hard limit is
     /// `hard_mult` percent of the soft limit. When the engine thinks on the
     /// opponent's time (the UCI option Ponder), the soft limit is
-    /// `ponder_scale` percent of what it would be.
+    /// `ponder_scale` percent of what it would be. With a number of moves
+    /// to the next time control, a move gets `mtg_share` percent of the
+    /// clock divided by that number plus `mtg_offset`.
     tm_horizon = 16, 4, 40, 3;
     tm_share = 40, 20, 70, 4;
     tm_share_bare = 30, 15, 50, 3;
@@ -133,4 +135,6 @@ params! {
     tm_ramp_plies = 24, 4, 60, 4;
     tm_hard_mult = 400, 200, 800, 40;
     tm_ponder_scale = 125, 100, 200, 10;
+    tm_mtg_share = 150, 80, 250, 10;
+    tm_mtg_offset = 5, 0, 15, 1;
 }

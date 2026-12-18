@@ -2,18 +2,29 @@
 //! (768 x input buckets -> hidden)x2 -> 8 output buckets, with the board
 //! mirrored so the viewer's king is on files a-d.
 //!
-//! usage: bucketed --data <shuffled.bin> [--hidden N] [--layout single|four]
+//! usage: bucketed --data <shuffled.bin> [--hidden N] [--layout single|four|eight|sixteen]
 //!                 [--id NAME] [--superbatches N] [--batches N] [--wdl X]
-//!                 [--lr X] [--threads N]
+//!                 [--lr X] [--threads N] [--load CHECKPOINT]
+//!                 [--mix FILE:TIMES]... [--passes N] [--seed N]
+//!
+//! `--load` starts from the weights and optimiser state of an earlier run
+//! (a directory under `checkpoints/`), to train it further on other data;
+//! then `--lr` should be small.
+//!
+//! With `--mix FILE:TIMES`, which may be given several times, the records of
+//! FILE are spread at random among those of the `--data` files so that FILE
+//! is read TIMES times in each pass over them (see `src/mix.rs`); the files
+//! must be shuffled. `--passes N` sets the batches of a superbatch so that
+//! the run makes N passes over all of it.
+//!
+//! `--layout` chooses the king buckets (see `src/layouts.rs`); the default is
+//! `four`.
 //!
 //! The hidden size, the bucket layout, `NUM_OUTPUT_BUCKETS`, `QA`, `QB` and
 //! `SCALE` must match `src/nnue.rs` in the engine (with `MIRRORED = true`).
 
 use bullet_lib::{
-    game::{
-        inputs::{ChessBucketsMirrored, get_num_buckets},
-        outputs::MaterialCount,
-    },
+    game::{inputs::ChessBucketsMirrored, outputs::MaterialCount},
     nn::{
         InitSettings, Shape,
         optimiser::{AdamW, AdamWParams},
@@ -25,27 +36,17 @@ use bullet_lib::{
     },
     value::{ValueTrainerBuilder, loader},
 };
+use tabx_trainer::{
+    layouts::{self, LAYOUT_FOUR},
+    mix::{self, MixedLoader},
+};
 
 const NUM_OUTPUT_BUCKETS: usize = 8;
-/// King bucket per king square on files a-d (rank 1 first); e-h are mirrored.
-/// `single`: mirroring only, one set of input weights.
-const LAYOUT_SINGLE: [usize; 32] = [0; 32];
-/// `four`: separate weights for a king in the corner, on the rest of the back
-/// rank, on the second rank, and anywhere further up the board.
-#[rustfmt::skip]
-const LAYOUT_FOUR: [usize; 32] = [
-    0, 0, 1, 1,
-    2, 2, 2, 2,
-    3, 3, 3, 3,
-    3, 3, 3, 3,
-    3, 3, 3, 3,
-    3, 3, 3, 3,
-    3, 3, 3, 3,
-    3, 3, 3, 3,
-];
 const SCALE: i32 = 400;
 const QA: i16 = 255;
 const QB: i16 = 64;
+/// Positions in a batch.
+const BATCH: usize = 16_384;
 
 struct Args {
     data: Vec<String>,
@@ -59,6 +60,14 @@ struct Args {
     wdl: f32,
     lr: f32,
     threads: usize,
+    /// Checkpoint directory of an earlier run to start from.
+    load: Option<String>,
+    /// Extra files to mix in, each as `FILE:TIMES`.
+    mix: Vec<String>,
+    /// Passes over the data in the whole run; sets `batches` if given.
+    passes: Option<f64>,
+    /// Seed for the placing of the extra files' records.
+    seed: u64,
 }
 
 fn parse_args() -> Args {
@@ -72,6 +81,10 @@ fn parse_args() -> Args {
         wdl: 0.5,
         lr: 0.001,
         threads: 4,
+        load: None,
+        mix: Vec::new(),
+        passes: None,
+        seed: 1,
     };
     let mut iter = std::env::args().skip(1);
     while let Some(flag) = iter.next() {
@@ -79,19 +92,17 @@ fn parse_args() -> Args {
         match flag.as_str() {
             "--data" => args.data.push(value()),
             "--hidden" => args.hidden = value().parse().expect("number"),
-            "--layout" => {
-                args.layout = match value().as_str() {
-                    "single" => LAYOUT_SINGLE,
-                    "four" => LAYOUT_FOUR,
-                    other => panic!("unknown layout {other}"),
-                }
-            }
+            "--layout" => args.layout = layouts::parse(&value()),
             "--id" => args.id = value(),
             "--superbatches" => args.superbatches = value().parse().expect("number"),
             "--batches" => args.batches = value().parse().expect("number"),
             "--wdl" => args.wdl = value().parse().expect("number"),
             "--lr" => args.lr = value().parse().expect("number"),
             "--threads" => args.threads = value().parse().expect("number"),
+            "--load" => args.load = Some(value()),
+            "--mix" => args.mix.push(value()),
+            "--passes" => args.passes = Some(value().parse().expect("number")),
+            "--seed" => args.seed = value().parse().expect("number"),
             other => panic!("unknown option {other}"),
         }
     }
@@ -104,7 +115,7 @@ fn main() {
 
     let hidden = args.hidden;
     let layout = args.layout;
-    let input_buckets = get_num_buckets(&layout);
+    let input_buckets = layouts::buckets(&layout);
 
     // With several king buckets a "factoriser" is trained alongside: a set of
     // weights shared by all buckets, folded into each bucket when saving.
@@ -152,12 +163,31 @@ fn main() {
         trainer.optimiser.set_params_for_weight("l0f", stricter_clipping);
     }
 
+    if let Some(path) = &args.load {
+        trainer.load_from_checkpoint(path);
+    }
+
+    // The data: the files one after the other, or with `--mix` the extra
+    // files spread among them.
+    let mixed = (!args.mix.is_empty()).then(|| MixedLoader::new(&args.data, &args.mix, args.seed));
+    let a_pass = match &mixed {
+        Some(loader) => {
+            println!("{}", loader.describe());
+            loader.records_per_pass()
+        }
+        None => args.data.iter().map(|path| mix::records(path)).sum(),
+    };
+    let batches = match args.passes {
+        Some(passes) => mix::batches_per_superbatch(a_pass, passes, args.superbatches, BATCH),
+        None => args.batches,
+    };
+
     let schedule = TrainingSchedule {
         net_id: args.id.clone(),
         eval_scale: SCALE as f32,
         steps: TrainingSteps {
-            batch_size: 16_384,
-            batches_per_superbatch: args.batches,
+            batch_size: BATCH,
+            batches_per_superbatch: batches,
             start_superbatch: 1,
             end_superbatch: args.superbatches,
         },
@@ -177,8 +207,11 @@ fn main() {
         batch_queue_size: 64,
     };
 
-    let files: Vec<&str> = args.data.iter().map(String::as_str).collect();
-    let data_loader = loader::DirectSequentialDataLoader::new(&files);
-
-    trainer.run(&schedule, &settings, &data_loader);
+    match &mixed {
+        Some(loader) => trainer.run(&schedule, &settings, loader),
+        None => {
+            let files: Vec<&str> = args.data.iter().map(String::as_str).collect();
+            trainer.run(&schedule, &settings, &loader::DirectSequentialDataLoader::new(&files));
+        }
+    }
 }
