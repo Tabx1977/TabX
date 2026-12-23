@@ -13,6 +13,7 @@
 //!                [--id NAME] [--superbatches N] [--batches N] [--wdl X]
 //!                [--lr X] [--threads N] [--sparsity X] [--load CHECKPOINT]
 //!                [--mix FILE:TIMES]... [--passes N] [--seed N]
+//!                [--probe-score-only] [--loss-power X]
 //!
 //! `--layout` chooses the king buckets: the first layer has a set of weights
 //! for each bucket, and each side uses the set for the square its own king
@@ -39,6 +40,15 @@
 //! must be shuffled. `--passes N` sets the batches of a superbatch so that
 //! the run makes N passes over all of it.
 //!
+//! With `--probe-score-only` a probe (a record whose last byte has bit 3 set,
+//! see the engine's `src/datagen.rs`) is trained on its search score alone,
+//! whatever `--wdl` says. Nobody played a probe out: its "result" was drawn
+//! at random from its score, which on average is the score again, so the
+//! result only adds noise to its target. Other records are not affected.
+//!
+//! `--loss-power X` makes the loss of a position |output - target|^X in
+//! place of the squared difference (X = 2, the default).
+//!
 //! The saved file holds, in this order:
 //!   first-layer weights   i16  B x 768 x hidden (per king bucket and input,
 //!                                               x 255; B is the number of
@@ -58,7 +68,7 @@
 //! (`TABX_NET_LAYOUT`).
 
 use bullet_lib::{
-    game::{inputs::ChessBucketsMirrored, outputs::MaterialCount},
+    game::{formats::bulletformat::ChessBoard, inputs::ChessBucketsMirrored, outputs::MaterialCount},
     nn::{
         InitSettings, Shape,
         optimiser::{AdamW, AdamWParams},
@@ -83,6 +93,14 @@ const QA: i16 = 255;
 const L1_LIMIT: f32 = 0.99;
 /// Positions in a batch.
 const BATCH: usize = 16_384;
+/// The bit of a record's last byte that marks a probe (see `src/datagen.rs`).
+const PROBE_BIT: u8 = 0x08;
+
+/// With `--probe-score-only`: the weight of the result in a record's target,
+/// none for a probe.
+fn score_only_for_probes(pos: &ChessBoard, wdl: f32) -> f32 {
+    if pos.extra()[2] & PROBE_BIT != 0 { 0.0 } else { wdl }
+}
 
 struct Args {
     data: Vec<String>,
@@ -109,6 +127,10 @@ struct Args {
     passes: Option<f64>,
     /// Seed for the placing of the extra files' records.
     seed: u64,
+    /// Train probes on their search score alone.
+    probe_score_only: bool,
+    /// Exponent of the loss (2 for the squared error).
+    loss_power: f32,
 }
 
 fn parse_args() -> Args {
@@ -129,6 +151,8 @@ fn parse_args() -> Args {
         mix: Vec::new(),
         passes: None,
         seed: 1,
+        probe_score_only: false,
+        loss_power: 2.0,
     };
     let mut iter = std::env::args().skip(1);
     while let Some(flag) = iter.next() {
@@ -150,11 +174,14 @@ fn parse_args() -> Args {
             "--mix" => args.mix.push(value()),
             "--passes" => args.passes = Some(value().parse().expect("number")),
             "--seed" => args.seed = value().parse().expect("number"),
+            "--probe-score-only" => args.probe_score_only = true,
+            "--loss-power" => args.loss_power = value().parse().expect("number"),
             other => panic!("unknown option {other}"),
         }
     }
     assert!(!args.data.is_empty(), "at least one --data file is required");
     assert!(args.hidden % 2 == 0, "--hidden must be even: its outputs are multiplied in pairs");
+    assert!(args.loss_power > 1.0, "--loss-power must be above 1");
     args
 }
 
@@ -165,6 +192,7 @@ fn main() {
     let input_buckets = layouts::buckets(&layout);
 
     let sparsity = args.sparsity;
+    let loss_power = args.loss_power;
 
     // The network: its output, and the pairwise products of both sides.
     macro_rules! network {
@@ -228,11 +256,20 @@ fn main() {
             SavedFormat::id("l3w").transpose(),
             SavedFormat::id("l3b"),
         ]);
-    let mut trainer = if sparsity > 0.0 {
-        builder.build_custom(|builder, (stm_inputs, ntm_inputs, output_buckets), targets| {
+    let builder = if args.probe_score_only { builder.wdl_adjust_function(score_only_for_probes) } else { builder };
+    let mut trainer = if sparsity > 0.0 || loss_power != 2.0 {
+        builder.build_custom(move |builder, (stm_inputs, ntm_inputs, output_buckets), targets| {
             let (output, products) = network!(builder, stm_inputs, ntm_inputs, output_buckets);
-            let mean_product = products.reduce_sum_rows() / hidden as f32;
-            let loss = output.sigmoid().squared_error(targets) + sparsity * mean_product;
+            let predicted = output.sigmoid();
+            let mut loss = if loss_power == 2.0 {
+                predicted.squared_error(targets)
+            } else {
+                predicted.power_error(targets, loss_power)
+            };
+            if sparsity > 0.0 {
+                let mean_product = products.reduce_sum_rows() / hidden as f32;
+                loss = loss + sparsity * mean_product;
+            }
             (output, loss)
         })
     } else {

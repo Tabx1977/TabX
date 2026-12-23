@@ -8,8 +8,9 @@ TabX has no graphical interface. Load it in any chess GUI that speaks UCI
 (Cute Chess, En Croissant, Nibbler, Arena, BanksiaGUI, ...) or drive it from
 the command line. Standard chess and Chess960 are both supported.
 
-The engine is young: 1.0 was its first release meant for rating lists, and 1.1
-is the second, with a larger network and Syzygy endgame tablebases.
+The engine is young: 1.0 was its first release meant for rating lists, 1.1
+brought a larger network and Syzygy endgame tablebases, and 1.2 a network
+trained longer, on two more rounds of games.
 
 ## Getting it
 
@@ -83,7 +84,7 @@ board), `eval` (static evaluation), `bench [depth]` and `perft <depth>`.
 
 ## The network
 
-`nets/gen15k4.bin`: 768 inputs, mirrored so that the viewer's king is always
+`nets/gen17k4.bin`: 768 inputs, mirrored so that the viewer's king is always
 on files a to d, with a set of weights for each of four places of that
 king (a1 or b1, c1 or d1, the second rank, further up, each side seen from
 its own end of the board), and a hidden layer of 1024 for each side. Each
@@ -98,13 +99,14 @@ move, each position labelled with the engine's search score and the game's
 result; and on 50 million positions one random move off those games, each
 searched once by the engine and labelled with that search's score, at three
 times the weight of a position from a game. Then further, at a lower
-learning rate, on a mixture that ends on the newest games: the 201 million
-positions of a fifteenth round and those of the tenth to the fourteenth
-make seven tenths of it, the earlier rounds and the positions off the games
-the rest, and the latter are now trained on their score alone. The first
-round of games was played with a hand-written evaluation (the PeSTO
-piece-square tables), every later round with the network trained on the
-rounds before it. No other engine's games, evaluations or networks were
+learning rate, on a mixture that ends on the newest games: the 202 million
+positions of a sixteenth and a seventeenth round, played with twice the
+usual nodes per move and counted twice, and those of the tenth to the
+fifteenth make three quarters of it, the earlier rounds and the positions
+off the games the rest, and the latter are now trained on their score alone.
+The first round of games was played with a hand-written evaluation (the
+PeSTO piece-square tables), every later round with the network trained on
+the rounds before it. No other engine's games, evaluations or networks were
 used.
 
 How a network is made (the commands assume the opening files and tools
@@ -153,7 +155,7 @@ named below are in `tools/`):
    ```
 
    `build.rs` compiles in the network named by `TABX_NET` (by default
-   `nets/gen15k4.bin`), with the hidden layer width and king bucket layout
+   `nets/gen17k4.bin`), with the hidden layer width and king bucket layout
    given, and `TABX_NET_LAYERS=16,32` for a network with the two further
    layers; if they do not describe the file, the build fails.
 

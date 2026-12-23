@@ -11,7 +11,7 @@
 //!
 //! Squares are numbered a1 = 0, b1 = 1, ..., h8 = 63.
 //!
-//! The network is `nets/gen15k4.bin`, a layered one 1024 wide with four king
+//! The network is `nets/gen17k4.bin`, a layered one 1024 wide with four king
 //! buckets, unless the environment says otherwise:
 //!
 //!     TABX_NET=nets/other.bin TABX_NET_HIDDEN=768 TABX_NET_LAYOUT=four cargo build --release
@@ -36,7 +36,7 @@
 //! and which one suits depends on the network: the margins were tuned with
 //! one network, and another's evaluations may be larger or less reliable.
 //! It is taken from `TABX_EVAL_SCALE` if that is set, else from a file
-//! beside the network with the extension `.scale` (`nets/gen15k4.scale`), else
+//! beside the network with the extension `.scale` (`nets/gen17k4.scale`), else
 //! it is 400. Eight numbers separated by commas give each output bucket its
 //! own, from the fewest pieces to the most. Whatever the scale, the engine
 //! reports scores in the trainer's centipawns.
@@ -55,7 +55,7 @@ const KING_STEPS: [(i32, i32); 8] =
 
 /// The network compiled in when the environment names no other (see above),
 /// and its shape.
-const DEFAULT_NET: &str = "nets/gen15k4.bin";
+const DEFAULT_NET: &str = "nets/gen17k4.bin";
 const DEFAULT_NET_HIDDEN: usize = 1024;
 const DEFAULT_NET_LAYOUT: &str = "four";
 const DEFAULT_NET_LAYERS: &str = "16,32";

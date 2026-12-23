@@ -36,7 +36,7 @@ use crate::types::*;
 
 // HIDDEN, BUCKET_LAYOUT, SCALE and NET_NAME (and L1 and L2 for a layered
 // network), written by build.rs for the network it compiles in
-// (`nets/gen15k4.bin` unless the environment names another).
+// (`nets/gen17k4.bin` unless the environment names another).
 include!(concat!(env!("OUT_DIR"), "/net.rs"));
 const OUTPUT_BUCKETS: usize = 8;
 /// Mirror the board horizontally when the viewer's king is on files e-h.

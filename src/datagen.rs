@@ -44,9 +44,9 @@
 //! |       | bit 2 = the game is a side line (see below),                     |
 //! |       | bit 3 = the position is a probe (see below)                      |
 //!
-//! The last three bytes are spare in the trainer's format and ignored by it.
-//! A game's records are written together and in order, so with these bytes
-//! the games can be told apart again in an unshuffled file.
+//! The last three bytes are spare in the trainer's format and ignored by it,
+//! except the probe mark with `layered --probe-score-only`. A game's records
+//! are written together and in order: unshuffled, these bytes tell games apart.
 //!
 //! With `--side-lines PERCENT` every position of a game has that chance of
 //! starting a side line: a random move other than the one played, and from
