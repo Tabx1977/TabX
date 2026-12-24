@@ -11,20 +11,26 @@ on:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
+        # On Windows as well: the tests drive the built engine over its
+        # standard input and output, as a GUI does, and play whole games.
+        os: [ubuntu-latest, windows-latest]
         # Without AVX2 (x86-64-v2) the network runs on its SSE2 code, which
         # the tests check as well.
         level: [x86-64-v3, x86-64-v2]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Rust
+        shell: bash
         run: rustup update stable && rustup default stable
       - name: Tests
         env:
           RUSTFLAGS: -C target-cpu=${{ matrix.level }}
         run: cargo test --release
       - name: Licence notices up to date
+        if: runner.os == 'Linux'
         run: python3 scripts/third_party_licenses.py | diff THIRD-PARTY-LICENSES.txt -
 
   build:
@@ -42,9 +48,11 @@ jobs:
       - name: Build
         shell: bash
         # Overrides the target-cpu=native of .cargo/config.toml: the binary
-        # has to run on other machines than this one.
+        # has to run on other machines than this one. On Windows the C runtime
+        # is linked in, so that the .exe starts on a machine without the
+        # Visual C++ runtime installed.
         env:
-          RUSTFLAGS: -C target-cpu=${{ matrix.level }}
+          RUSTFLAGS: -C target-cpu=${{ matrix.level }} ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
         run: cargo build --release
       - name: Package
         shell: bash
@@ -55,6 +63,10 @@ jobs:
           mkdir dist
           cp "target/release/tabx$exe" "dist/$name"
           "dist/$name" bench
+          if [[ "$system" == windows ]] && grep -qi vcruntime140 "dist/$name"; then
+            echo "the C runtime is not linked into $name"
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: tabx-${{ runner.os }}-${{ matrix.level }}
